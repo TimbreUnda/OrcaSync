@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/orcasync-core",
+    "crates/orcasync-providers",
+    "crates/provider-github",
+    "crates/provider-gdrive",
+    "crates/provider-localfs",
+    "crates/orcasync-fs",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/orcasync/orcasync"
+authors = ["OrcaSync contributors"]
+rust-version = "1.77"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync"] }
+anyhow = "1"
+thiserror = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+directories = "5"
+notify = "6"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+sha2 = "0.10"
+walkdir = "2"
+chrono = { version = "0.4", default-features = false, features = ["serde", "clock"] }
+
+# Workspace crates (path deps for the Tauri shell)
+orcasync-core = { path = "crates/orcasync-core" }
+orcasync-providers = { path = "crates/orcasync-providers" }
+orcasync-fs = { path = "crates/orcasync-fs" }
+provider-github = { path = "crates/provider-github" }
+provider-gdrive = { path = "crates/provider-gdrive" }
+provider-localfs = { path = "crates/provider-localfs" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

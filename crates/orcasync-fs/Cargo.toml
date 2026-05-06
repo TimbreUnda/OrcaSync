@@ -1,0 +1,17 @@
+[package]
+name = "orcasync-fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OrcaSlicer profile directory discovery and filesystem watching."
+
+[dependencies]
+orcasync-core.workspace = true
+serde.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+directories.workspace = true
+notify.workspace = true
+walkdir.workspace = true

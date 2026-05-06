@@ -1,0 +1,17 @@
+[package]
+name = "provider-github"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GitHub (git) sync backend for OrcaSync."
+
+[dependencies]
+orcasync-core.workspace = true
+orcasync-providers.workspace = true
+async-trait.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+tracing.workspace = true
+# git backend chosen at impl time: gix or git2.

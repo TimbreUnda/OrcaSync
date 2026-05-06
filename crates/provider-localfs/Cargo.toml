@@ -1,0 +1,18 @@
+[package]
+name = "provider-localfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local filesystem / SMB share sync backend for OrcaSync."
+
+[dependencies]
+orcasync-core.workspace = true
+orcasync-providers.workspace = true
+async-trait.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+tracing.workspace = true
+walkdir.workspace = true
+tokio.workspace = true

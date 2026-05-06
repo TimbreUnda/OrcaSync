@@ -33,8 +33,11 @@ impl ProfileKind {
         }
     }
 
-    pub const ALL: [ProfileKind; 3] =
-        [ProfileKind::Printer, ProfileKind::Filament, ProfileKind::Process];
+    pub const ALL: [ProfileKind; 3] = [
+        ProfileKind::Printer,
+        ProfileKind::Filament,
+        ProfileKind::Process,
+    ];
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,7 +62,11 @@ impl Profile {
 
     /// Build a `Profile` from a parsed JSON body, recomputing the hash and
     /// best-effort name extraction.
-    pub fn from_body(id: String, kind: ProfileKind, body: serde_json::Value) -> Result<Self, CoreError> {
+    pub fn from_body(
+        id: String,
+        kind: ProfileKind,
+        body: serde_json::Value,
+    ) -> Result<Self, CoreError> {
         let name = body
             .get("name")
             .and_then(|v| v.as_str())
@@ -70,7 +77,14 @@ impl Profile {
             .and_then(|v| v.as_str())
             .map(|s| s.to_owned());
         let content_hash = hash_body(&body)?;
-        Ok(Self { id, kind, name, vendor, body, content_hash })
+        Ok(Self {
+            id,
+            kind,
+            name,
+            vendor,
+            body,
+            content_hash,
+        })
     }
 }
 

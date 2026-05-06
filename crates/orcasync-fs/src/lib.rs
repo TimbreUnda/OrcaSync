@@ -11,9 +11,17 @@ pub enum FsError {
     #[error("could not resolve user config directory")]
     NoConfigDir,
     #[error("io {path}: {source}")]
-    Io { path: PathBuf, #[source] source: std::io::Error },
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("parse {path}: {source}")]
-    Parse { path: PathBuf, #[source] source: serde_json::Error },
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
     #[error(transparent)]
     Core(#[from] orcasync_core::CoreError),
 }
@@ -40,7 +48,10 @@ pub fn scan_profiles(root: &Path) -> Result<ProfileSet, FsError> {
         if !dir.exists() {
             continue;
         }
-        for entry in walkdir::WalkDir::new(&dir).into_iter().filter_map(Result::ok) {
+        for entry in walkdir::WalkDir::new(&dir)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
             let path = entry.path();
             if !entry.file_type().is_file() {
                 continue;
@@ -52,9 +63,15 @@ pub fn scan_profiles(root: &Path) -> Result<ProfileSet, FsError> {
                 Some(s) => s.to_owned(),
                 None => continue,
             };
-            let bytes = std::fs::read(path).map_err(|e| FsError::Io { path: path.into(), source: e })?;
-            let body: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|e| FsError::Parse { path: path.into(), source: e })?;
+            let bytes = std::fs::read(path).map_err(|e| FsError::Io {
+                path: path.into(),
+                source: e,
+            })?;
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|e| FsError::Parse {
+                    path: path.into(),
+                    source: e,
+                })?;
             let profile = Profile::from_body(id, kind, body)?;
             set.profiles.push(profile);
         }

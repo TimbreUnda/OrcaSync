@@ -2346,6 +2346,7 @@ name = "orcasync-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "orcasync-core",
  "orcasync-fs",
  "orcasync-providers",
@@ -2396,6 +2397,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "orcasync-core",
  "serde",
  "serde_json",
@@ -2734,6 +2736,7 @@ dependencies = [
  "orcasync-providers",
  "serde",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
 ]
 

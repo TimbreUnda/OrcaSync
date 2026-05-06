@@ -15,3 +15,6 @@ thiserror.workspace = true
 serde.workspace = true
 tracing.workspace = true
 # git backend chosen at impl time: gix or git2.
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

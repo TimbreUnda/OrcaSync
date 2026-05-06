@@ -16,8 +16,8 @@ const errorMessage = ref<string>('')
 const start = ref<DeviceCodeStart | null>(null)
 const codeCopied = ref(false)
 
-const steps = ['Provider', 'Sign in', 'Storage', 'Confirm']
-const currentStep = 2
+const steps = ['Choose storage', 'Authenticate', 'Pick backup']
+const currentStep = 1
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let cancelled = false

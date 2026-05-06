@@ -12,8 +12,8 @@ import {
 
 const router = useRouter()
 
-const steps = ['Provider', 'Sign in', 'Storage', 'Confirm']
-const currentStep = 3
+const steps = ['Choose storage', 'Authenticate', 'Pick backup']
+const currentStep = 2
 
 const draft = ref<OnboardingDraft | null>(null)
 const localManifest = ref<Manifest | null>(null)
@@ -61,7 +61,7 @@ async function onFinish() {
   try {
     await setOnboardingAutoSync(autoSync.value)
     await completeOnboarding()
-    router.push('/dashboard')
+    router.push('/sync')
   } catch (e: unknown) {
     errorMessage.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -170,9 +170,10 @@ onMounted(load)
             </svg>
           </span>
           <div>
-            <div style="font-weight: 600; font-size: 12.5px">Local profiles will be reconciled with remote</div>
+            <div style="font-weight: 600; font-size: 12.5px">One side will replace the other</div>
             <div style="font-size: 11.5px; margin-top: 2px">
-              You'll choose how on the next push — pull from remote, push your local changes, or merge.
+              From the dashboard you can either Upload your local presets to GitHub or Download
+              what's already there. There's no automatic merge.
             </div>
           </div>
         </div>

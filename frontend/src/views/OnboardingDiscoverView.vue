@@ -11,7 +11,7 @@ import {
 
 const router = useRouter()
 
-const steps = ['Provider', 'Sign in', 'Storage', 'Confirm']
+const steps = ['Choose storage', 'Authenticate', 'Pick backup']
 const currentStep = 2
 
 const user = ref<GitHubUser | null>(null)
@@ -102,9 +102,7 @@ async function onContinue() {
 }
 
 function onCreateNew() {
-  // TODO: Create-new view comes in a follow-up.
-  // eslint-disable-next-line no-console
-  console.log('create new requested')
+  router.push('/onboarding/create')
 }
 
 onMounted(load)

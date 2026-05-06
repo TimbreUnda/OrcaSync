@@ -34,8 +34,8 @@ const recommended = computed(() => kinds.value.filter((k) => k.group === 'recomm
 const cloud = computed(() => kinds.value.filter((k) => k.group === 'cloud'))
 const canContinue = computed(() => selected.value !== null)
 
-const steps = ['Provider', 'Sign in', 'Storage', 'Confirm']
-const currentStep = 1
+const steps = ['Choose storage', 'Authenticate', 'Pick backup']
+const currentStep = 0
 
 onMounted(async () => {
   try {
@@ -207,7 +207,7 @@ function onContinue() {
       </div>
 
       <div class="os-footer">
-        <button class="os-btn" type="button">Back</button>
+        <button class="os-btn" type="button" @click="router.push('/')">Back</button>
         <button class="os-btn os-btn-primary" type="button" :disabled="!canContinue" :style="{ opacity: canContinue ? 1 : 0.5 }" @click="onContinue">
           Continue
           <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">

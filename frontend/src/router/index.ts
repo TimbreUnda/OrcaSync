@@ -6,6 +6,12 @@ const router = createRouter({
   routes: [
     {
       path: '/',
+      name: 'welcome',
+      component: () => import('../views/WelcomeView.vue'),
+      meta: { onboarding: true, entry: true },
+    },
+    {
+      path: '/onboarding/providers',
       name: 'onboarding-providers',
       component: () => import('../views/OnboardingProvidersView.vue'),
       meta: { onboarding: true },
@@ -23,33 +29,65 @@ const router = createRouter({
       meta: { onboarding: true },
     },
     {
+      path: '/onboarding/create',
+      name: 'onboarding-create',
+      component: () => import('../views/CreateBackupView.vue'),
+      meta: { onboarding: true },
+    },
+    {
       path: '/onboarding/confirm',
       name: 'onboarding-confirm',
       component: () => import('../views/OnboardingConfirmView.vue'),
       meta: { onboarding: true },
     },
+    { path: '/dashboard', redirect: '/sync' },
     {
-      path: '/dashboard',
-      name: 'dashboard',
-      component: () => import('../views/DashboardView.vue'),
+      path: '/sync',
+      name: 'sync',
+      component: () => import('../views/SyncView.vue'),
+    },
+    {
+      path: '/sync/progress',
+      name: 'sync-progress',
+      component: () => import('../views/ProgressView.vue'),
+    },
+    {
+      path: '/profiles',
+      name: 'profiles',
+      component: () => import('../views/ProfilesView.vue'),
+    },
+    {
+      path: '/history',
+      name: 'history',
+      component: () => import('../views/HistoryView.vue'),
+    },
+    {
+      path: '/settings',
+      name: 'settings',
+      component: () => import('../views/SettingsView.vue'),
+    },
+    {
+      path: '/upload',
+      name: 'upload',
+      component: () => import('../views/UploadView.vue'),
+    },
+    {
+      path: '/download',
+      name: 'download',
+      component: () => import('../views/DownloadView.vue'),
     },
   ],
 })
 
-// Skip onboarding once it's complete: an explicit deep-link to "/" still
-// works as a "start over" path because the user can clear the draft from
-// the dashboard, but cold-launches with a finished draft go straight to
-// the dashboard.
 router.beforeEach(async (to) => {
-  if (!to.meta.onboarding) return true
-  if (to.name !== 'onboarding-providers') return true
+  if (!to.meta.entry) return true
   try {
     const draft = await getOnboardingDraft()
     if (draft.completed_at && draft.config) {
-      return { name: 'dashboard' }
+      return { name: 'sync' }
     }
   } catch {
-    /* running outside Tauri — fall through to onboarding */
+    /* not in tauri */
   }
   return true
 })

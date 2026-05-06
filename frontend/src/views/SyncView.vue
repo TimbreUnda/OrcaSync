@@ -1,0 +1,507 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { getOnboardingDraft, scanLocalManifest, type Manifest, type OnboardingDraft } from '../ipc'
+import AppShell from '../components/AppShell.vue'
+import AppSidebar from '../components/AppSidebar.vue'
+
+type SyncState = 'synced' | 'local-newer' | 'remote-newer' | 'first-time'
+
+const router = useRouter()
+const draft = ref<OnboardingDraft | null>(null)
+const manifest = ref<Manifest | null>(null)
+const state = ref<SyncState>('local-newer')
+
+onMounted(async () => {
+  try {
+    const [d, m] = await Promise.all([
+      getOnboardingDraft(),
+      scanLocalManifest().catch(() => null),
+    ])
+    draft.value = d
+    manifest.value = m
+  } catch {
+    /* not in tauri */
+  }
+})
+
+const repoLabel = computed(() => {
+  const c = draft.value?.config
+  if (c && c.kind === 'github') return c.repo.split('/')[1] || c.repo
+  return 'orcaslicer-cfg'
+})
+
+const local = computed(() => {
+  switch (state.value) {
+    case 'first-time':
+      return { label: 'This Mac', when: '—', sub: 'Never uploaded' }
+    case 'local-newer':
+      return { label: 'This Mac', when: 'Today, 14:02', sub: '12 minutes ago' }
+    case 'remote-newer':
+      return { label: 'This Mac', when: 'Yesterday, 18:14', sub: '2 days ago' }
+    default:
+      return { label: 'This Mac', when: 'Yesterday, 18:14', sub: 'in sync' }
+  }
+})
+
+const remote = computed(() => {
+  switch (state.value) {
+    case 'first-time':
+      return { label: repoLabel.value, when: '—', sub: 'Empty backup' }
+    case 'remote-newer':
+      return { label: repoLabel.value, when: 'Today, 13:48', sub: '26 minutes ago · workshop-pi' }
+    case 'local-newer':
+      return { label: repoLabel.value, when: 'Yesterday, 18:14', sub: 'yesterday' }
+    default:
+      return { label: repoLabel.value, when: 'Yesterday, 18:14', sub: 'in sync' }
+  }
+})
+
+interface Center {
+  color: string
+  soft: string
+  iconPath: string
+  title: string
+  detail: string
+}
+
+const center = computed<Center>(() => {
+  switch (state.value) {
+    case 'synced':
+      return {
+        color: 'var(--ok)',
+        soft: 'var(--ok-soft)',
+        iconPath: 'M3 8.5L6.5 12 13 4.5',
+        title: 'In sync',
+        detail: 'Both copies match',
+      }
+    case 'local-newer':
+      return {
+        color: 'var(--accent)',
+        soft: 'var(--accent-soft)',
+        iconPath: 'M8 14V5M4 9l4-4 4 4',
+        title: 'Local is newer',
+        detail: "You have changes that aren't on the remote yet",
+      }
+    case 'remote-newer':
+      return {
+        color: 'var(--warn)',
+        soft: 'var(--warn-soft)',
+        iconPath: 'M8 2v9M4 7l4 4 4-4',
+        title: 'Remote is newer',
+        detail: 'Another machine pushed changes',
+      }
+    default:
+      return {
+        color: 'var(--text-muted)',
+        soft: 'var(--bg-sunk)',
+        iconPath: 'M8 3v10M3 8h10',
+        title: 'Nothing uploaded yet',
+        detail: 'Your first sync will populate the backup',
+      }
+  }
+})
+
+const action = computed(() => {
+  switch (state.value) {
+    case 'first-time':
+      return { primary: 'upload' as const, reason: 'Upload your local profiles to start using this backup.' }
+    case 'local-newer':
+      return {
+        primary: 'upload' as const,
+        reason: 'Your local profiles are newer than the remote. Upload to overwrite the remote copy.',
+      }
+    case 'remote-newer':
+      return {
+        primary: 'download' as const,
+        reason: 'The remote was updated from another machine. Download to overwrite your local copy.',
+      }
+    default:
+      return { primary: null, reason: "Both copies match. There's nothing to sync right now." }
+  }
+})
+
+const isSynced = computed(() => state.value === 'synced')
+const isFirst = computed(() => state.value === 'first-time')
+const counts = computed(() => {
+  const m = { printer: 0, filament: 0, process: 0 }
+  for (const e of manifest.value?.entries ?? []) m[e.kind]++
+  return m
+})
+
+const reasonBg = computed(() => {
+  if (isSynced.value) return 'var(--ok-soft)'
+  if (state.value === 'first-time') return 'var(--bg-sunk)'
+  if (state.value === 'remote-newer') return 'var(--warn-soft)'
+  return 'var(--accent-soft)'
+})
+const reasonColor = computed(() => {
+  if (isSynced.value) return 'var(--ok)'
+  if (state.value === 'remote-newer') return 'var(--warn)'
+  return 'var(--accent)'
+})
+
+function onUpload() {
+  router.push('/upload')
+}
+function onDownload() {
+  router.push('/download')
+}
+</script>
+
+<template>
+  <AppShell :show-sidebar="true">
+    <template #sidebar>
+      <AppSidebar />
+    </template>
+
+    <div class="os-toolbar">
+      <div class="os-toolbar-title">Sync</div>
+      <span class="os-toolbar-sub">·</span>
+      <span class="os-toolbar-sub">{{ repoLabel }}</span>
+      <div style="flex: 1" />
+      <div class="state-switch">
+        <span class="os-faint" style="font-size: 11px">State:</span>
+        <button
+          v-for="s in (['synced', 'local-newer', 'remote-newer', 'first-time'] as SyncState[])"
+          :key="s"
+          class="os-btn os-btn-ghost"
+          :class="{ 'state-active': state === s }"
+          style="height: 22px; font-size: 11px; padding: 0 8px"
+          type="button"
+          @click="state = s"
+        >
+          {{ s }}
+        </button>
+      </div>
+      <button class="os-btn" type="button">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 1 1-3-6.7M21 4v5h-5" />
+        </svg>
+        Check now
+      </button>
+    </div>
+
+    <div class="os-content">
+      <div class="hero">
+        <div class="side" :class="{ newer: state === 'local-newer' }">
+          <span v-if="state === 'local-newer'" class="newer-pill os-pill os-pill-accent">NEWER</span>
+          <div class="side-head">
+            <div class="side-icon">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+              </svg>
+            </div>
+            <div style="flex: 1; min-width: 0">
+              <div class="os-h3 side-eyebrow">Local</div>
+              <div class="side-name">{{ local.label }}</div>
+            </div>
+          </div>
+          <div class="os-h3 side-eyebrow">Last updated</div>
+          <div class="side-when os-mono">{{ local.when }}</div>
+          <div class="os-faint side-sub">{{ local.sub }}</div>
+        </div>
+
+        <div class="center-col">
+          <div class="center-icon" :style="{ background: center.soft, color: center.color }">
+            <svg width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path :d="center.iconPath" />
+            </svg>
+          </div>
+          <div class="center-title" :style="{ color: center.color }">{{ center.title }}</div>
+        </div>
+
+        <div class="side" :class="{ newer: state === 'remote-newer' }">
+          <span v-if="state === 'remote-newer'" class="newer-pill os-pill os-pill-warn">NEWER</span>
+          <div class="side-head">
+            <div class="side-icon">
+              <svg width="16" height="16" viewBox="0 0 22 22" fill="currentColor">
+                <path d="M11 5.5c-3 0-5.5 2.5-5.5 5.5 0 2.5 1.6 4.6 3.8 5.3.3.06.4-.13.4-.28v-1c-1.5.3-1.9-.7-1.9-.7-.25-.6-.6-.8-.6-.8-.5-.3.04-.3.04-.3.55.04.85.6.85.6.5.85 1.3.6 1.6.45.05-.36.2-.6.36-.74-1.2-.14-2.45-.6-2.45-2.65 0-.6.2-1.1.55-1.5-.06-.14-.24-.7.05-1.45 0 0 .45-.14 1.5.55a5 5 0 0 1 1.36-.18c.46.002.93.06 1.36.18 1.05-.7 1.5-.55 1.5-.55.3.75.11 1.31.05 1.45.34.4.55.9.55 1.5 0 2.05-1.25 2.5-2.45 2.65.2.17.38.5.38 1.02v1.5c0 .15.1.34.4.28a5.5 5.5 0 0 0 3.8-5.3C16.5 8 14 5.5 11 5.5z" />
+              </svg>
+            </div>
+            <div style="flex: 1; min-width: 0">
+              <div class="os-h3 side-eyebrow">Remote</div>
+              <div class="side-name">{{ remote.label }}</div>
+            </div>
+          </div>
+          <div class="os-h3 side-eyebrow">Last updated</div>
+          <div class="side-when os-mono">{{ remote.when }}</div>
+          <div class="os-faint side-sub">{{ remote.sub }}</div>
+        </div>
+      </div>
+
+      <div class="reason os-card os-card-tight" :style="{ background: reasonBg }">
+        <span :style="{ color: reasonColor }">
+          <svg v-if="isSynced" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 8.5L6.5 12 13 4.5" />
+          </svg>
+          <svg v-else width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 1.5l7 12.5H1z" />
+            <path d="M8 6.5v3.5M8 12.2v.1" />
+          </svg>
+        </span>
+        <div class="reason-text">{{ action.reason }}</div>
+      </div>
+
+      <div class="action-grid">
+        <button
+          type="button"
+          class="action-tile"
+          :class="{ emphasis: action.primary === 'upload' }"
+          :disabled="isSynced"
+          @click="onUpload"
+        >
+          <div class="action-head">
+            <span class="action-icon">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 14V5M4 9l4-4 4 4M2 2h12" />
+              </svg>
+            </span>
+            <div style="flex: 1">
+              <div class="action-title">Upload</div>
+              <div class="action-direction os-mono">Local → Remote</div>
+            </div>
+            <span v-if="action.primary === 'upload'" class="action-badge">RECOMMENDED</span>
+          </div>
+          <div class="action-sub">Replace the remote backup with this Mac's profiles.</div>
+        </button>
+
+        <button
+          type="button"
+          class="action-tile"
+          :class="{ emphasis: action.primary === 'download' }"
+          :disabled="isSynced || isFirst"
+          @click="onDownload"
+        >
+          <div class="action-head">
+            <span class="action-icon">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 2v9M4 7l4 4 4-4M2 14h12" />
+              </svg>
+            </span>
+            <div style="flex: 1">
+              <div class="action-title">Download</div>
+              <div class="action-direction os-mono">Remote → Local</div>
+            </div>
+            <span v-if="action.primary === 'download'" class="action-badge">RECOMMENDED</span>
+          </div>
+          <div class="action-sub">Replace this Mac's profiles with the remote backup.</div>
+        </button>
+      </div>
+
+      <div class="footer-stats">
+        <span><span class="os-mono stat-num">{{ counts.printer }}</span> printers</span>
+        <span><span class="os-mono stat-num">{{ counts.filament }}</span> filaments</span>
+        <span><span class="os-mono stat-num">{{ counts.process }}</span> processes</span>
+        <span style="flex: 1" />
+        <span class="os-faint">Auto-check every 30 min</span>
+      </div>
+    </div>
+  </AppShell>
+</template>
+
+<style scoped>
+.os-content {
+  padding: 22px;
+}
+.state-switch {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 10px;
+}
+.state-switch .state-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.hero {
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.side {
+  flex: 1;
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 18px;
+  position: relative;
+  box-shadow: var(--shadow-sm);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.side.newer {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.newer-pill {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  font-size: 10px;
+}
+.side-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.side-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: var(--bg-sunk);
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 36px;
+}
+.side-eyebrow {
+  margin-bottom: 2px;
+}
+.side-name {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.side-when {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.side-sub {
+  font-size: 11.5px;
+  margin-top: 2px;
+}
+.center-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 56px;
+  gap: 8px;
+}
+.center-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.center-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+}
+.reason {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+  border-color: transparent !important;
+  border: none;
+}
+.reason-text {
+  flex: 1;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.action-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.action-tile {
+  text-align: left;
+  padding: 16px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+  font: inherit;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: pointer;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+.action-tile:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.action-tile:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.action-tile.emphasis {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+  box-shadow: 0 4px 14px color-mix(in oklch, var(--accent) 30%, transparent);
+}
+.action-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.action-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--bg-sunk);
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 32px;
+}
+.action-tile.emphasis .action-icon {
+  background: rgba(255, 255, 255, 0.18);
+  color: var(--accent-fg);
+}
+.action-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+.action-direction {
+  font-size: 11px;
+  margin-top: 2px;
+  opacity: 0.65;
+}
+.action-tile.emphasis .action-direction {
+  opacity: 0.85;
+}
+.action-badge {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  opacity: 0.85;
+}
+.action-sub {
+  font-size: 12.5px;
+  line-height: 1.45;
+  opacity: 0.75;
+}
+.action-tile.emphasis .action-sub {
+  opacity: 0.9;
+}
+.footer-stats {
+  display: flex;
+  gap: 18px;
+  padding: 14px 4px 0;
+  border-top: 1px solid var(--line);
+  margin-top: 18px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.stat-num {
+  color: var(--text);
+  font-weight: 600;
+}
+</style>

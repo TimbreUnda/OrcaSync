@@ -39,13 +39,15 @@ export interface ProviderKindInfo {
 export type ProviderConfig =
   | { kind: 'github'; repo: string; branch: string; auth_ref: string }
   | { kind: 'git'; remote_url: string; branch: string; auth_ref: string }
-  | { kind: 'google-drive'; folder_id: string; auth_ref: string }
-  | { kind: 'local-fs'; root: string }
+  | { kind: 'gdrive'; folder_id: string; auth_ref: string }
+  | { kind: 'localfs'; root: string }
 
 export interface OnboardingDraft {
   kind: ProviderKind | null
   config: ProviderConfig | null
   encrypt: boolean
+  auto_sync: boolean | null
+  completed_at: string | null
   updated_at: string | null
 }
 
@@ -64,6 +66,15 @@ export const getOnboardingDraft = () =>
 export const setOnboardingKind = (kind: ProviderKind) =>
   invoke<OnboardingDraft>('set_onboarding_kind', { kind })
 
+export const setOnboardingConfig = (config: ProviderConfig) =>
+  invoke<OnboardingDraft>('set_onboarding_config', { config })
+
+export const setOnboardingAutoSync = (autoSync: boolean) =>
+  invoke<OnboardingDraft>('set_onboarding_auto_sync', { autoSync })
+
+export const completeOnboarding = () =>
+  invoke<OnboardingDraft>('complete_onboarding')
+
 export const setOnboardingEncrypt = (encrypt: boolean) =>
   invoke<OnboardingDraft>('set_onboarding_encrypt', { encrypt })
 
@@ -72,3 +83,55 @@ export const clearOnboardingDraft = () =>
 
 export const validateProviderConfig = (config: ProviderConfig) =>
   invoke<void>('validate_provider_config', { config })
+
+// ---------------------------------------------------------------------------
+// GitHub OAuth (device flow)
+// ---------------------------------------------------------------------------
+
+export interface DeviceCodeStart {
+  device_code: string
+  user_code: string
+  verification_uri: string
+  verification_uri_complete: string
+  expires_in: number
+  interval: number
+}
+
+export type DeviceCodePoll =
+  | { status: 'authorized'; access_token: string; token_type: string; scope: string }
+  | { status: 'pending' }
+  | { status: 'slow_down'; interval: number }
+  | { status: 'expired' }
+  | { status: 'denied' }
+
+export const githubBeginDeviceFlow = () =>
+  invoke<DeviceCodeStart>('github_begin_device_flow')
+
+export const githubPollDeviceFlow = (deviceCode: string) =>
+  invoke<DeviceCodePoll>('github_poll_device_flow', { deviceCode })
+
+export const githubTokenPresent = () => invoke<boolean>('github_token_present')
+
+export interface GitHubUser {
+  login: string
+  name: string | null
+  avatar_url: string | null
+}
+
+export interface GitHubRepo {
+  name: string
+  full_name: string
+  private: boolean
+  description: string | null
+  default_branch: string
+  updated_at: string | null
+  pushed_at: string | null
+  size: number
+  html_url: string
+  owner_login: string
+  topics: string[]
+  is_backup: boolean
+}
+
+export const githubFetchUser = () => invoke<GitHubUser>('github_fetch_user')
+export const githubListRepos = () => invoke<GitHubRepo[]>('github_list_repos')

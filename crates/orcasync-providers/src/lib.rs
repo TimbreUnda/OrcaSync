@@ -24,11 +24,14 @@ pub enum ProviderError {
 /// `ProviderConfig` and as a standalone "user picked X but hasn't filled in
 /// the details yet" marker on `OnboardingDraft`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
+    #[serde(rename = "github")]
     GitHub,
+    #[serde(rename = "git")]
     Git,
+    #[serde(rename = "gdrive")]
     GoogleDrive,
+    #[serde(rename = "localfs")]
     LocalFs,
 }
 
@@ -51,27 +54,26 @@ impl ProviderKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind")]
 pub enum ProviderConfig {
     /// Hosted GitHub repo, identified by `owner/name`.
+    #[serde(rename = "github")]
     GitHub {
         repo: String,
         branch: String,
         auth_ref: String,
     },
     /// Any other git remote — GitLab, Gitea, self-hosted, raw HTTPS/SSH URL.
+    #[serde(rename = "git")]
     Git {
         remote_url: String,
         branch: String,
         auth_ref: String,
     },
-    GoogleDrive {
-        folder_id: String,
-        auth_ref: String,
-    },
-    LocalFs {
-        root: String,
-    },
+    #[serde(rename = "gdrive")]
+    GoogleDrive { folder_id: String, auth_ref: String },
+    #[serde(rename = "localfs")]
+    LocalFs { root: String },
 }
 
 impl ProviderConfig {
@@ -94,6 +96,14 @@ pub struct OnboardingDraft {
     /// Filled in by later wizard screens (sign-in, repo/folder pick, ...).
     pub config: Option<ProviderConfig>,
     pub encrypt: bool,
+    /// `Some(true|false)` once the Confirm screen records the user's choice
+    /// between background auto-sync and manual push/pull.
+    #[serde(default)]
+    pub auto_sync: Option<bool>,
+    /// Set by `complete_onboarding` once the wizard reaches the end. The app
+    /// shell uses this to skip onboarding on subsequent launches.
+    #[serde(default)]
+    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
     pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 

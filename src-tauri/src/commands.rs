@@ -116,6 +116,46 @@ pub fn set_onboarding_kind<R: Runtime>(
 }
 
 #[tauri::command]
+pub fn set_onboarding_config<R: Runtime>(
+    app: AppHandle<R>,
+    config: ProviderConfig,
+) -> Result<OnboardingDraft, AppError> {
+    let mut draft = onboarding::load(&app)?;
+    draft.kind = Some(config.kind());
+    draft.config = Some(config);
+    draft.updated_at = Some(chrono::Utc::now());
+    onboarding::save(&app, &draft)?;
+    Ok(draft)
+}
+
+#[tauri::command]
+pub fn set_onboarding_auto_sync<R: Runtime>(
+    app: AppHandle<R>,
+    auto_sync: bool,
+) -> Result<OnboardingDraft, AppError> {
+    let mut draft = onboarding::load(&app)?;
+    draft.auto_sync = Some(auto_sync);
+    draft.updated_at = Some(chrono::Utc::now());
+    onboarding::save(&app, &draft)?;
+    Ok(draft)
+}
+
+#[tauri::command]
+pub fn complete_onboarding<R: Runtime>(app: AppHandle<R>) -> Result<OnboardingDraft, AppError> {
+    let mut draft = onboarding::load(&app)?;
+    if draft.config.is_none() {
+        return Err(AppError::Message(
+            "cannot complete onboarding without a provider config".into(),
+        ));
+    }
+    let now = chrono::Utc::now();
+    draft.completed_at = Some(now);
+    draft.updated_at = Some(now);
+    onboarding::save(&app, &draft)?;
+    Ok(draft)
+}
+
+#[tauri::command]
 pub fn set_onboarding_encrypt<R: Runtime>(
     app: AppHandle<R>,
     encrypt: bool,
@@ -157,6 +197,86 @@ pub async fn validate_provider_config(config: ProviderConfig) -> Result<(), AppE
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// GitHub OAuth (device flow)
+// ---------------------------------------------------------------------------
+
+/// OAuth client id of the public OrcaSync GitHub App. Safe to embed —
+/// device-flow security relies on the user-confirmed code, not on the
+/// client id being secret. Configured via environment so it can be swapped
+/// in dev/staging without recompiling, but we ship a sensible default.
+const GITHUB_OAUTH_CLIENT_ID: &str = match option_env!("ORCASYNC_GITHUB_CLIENT_ID") {
+    Some(v) => v,
+    None => "Ov23liqDQpMANyXY6anu",
+};
+const GITHUB_OAUTH_SCOPE: &str = "repo read:user";
+
+#[tauri::command]
+pub async fn github_begin_device_flow() -> Result<provider_github::DeviceCodeStart, AppError> {
+    let start = provider_github::begin_device_flow(GITHUB_OAUTH_CLIENT_ID, GITHUB_OAUTH_SCOPE)
+        .await
+        .map_err(AppError::from)?;
+    Ok(start)
+}
+
+#[tauri::command]
+pub async fn github_poll_device_flow<R: Runtime>(
+    app: AppHandle<R>,
+    device_code: String,
+) -> Result<provider_github::DeviceCodePoll, AppError> {
+    let poll = provider_github::poll_device_flow(GITHUB_OAUTH_CLIENT_ID, &device_code)
+        .await
+        .map_err(AppError::from)?;
+    if let provider_github::DeviceCodePoll::Authorized {
+        access_token,
+        token_type,
+        scope,
+    } = &poll
+    {
+        onboarding::save_github_token(
+            &app,
+            &onboarding::GitHubToken {
+                access_token: access_token.clone(),
+                token_type: token_type.clone(),
+                scope: scope.clone(),
+                obtained_at: chrono::Utc::now(),
+            },
+        )?;
+        let mut draft = onboarding::load(&app)?;
+        draft.kind = Some(orcasync_providers::ProviderKind::GitHub);
+        draft.updated_at = Some(chrono::Utc::now());
+        onboarding::save(&app, &draft)?;
+    }
+    Ok(poll)
+}
+
+#[tauri::command]
+pub fn github_token_present<R: Runtime>(app: AppHandle<R>) -> Result<bool, AppError> {
+    Ok(onboarding::load_github_token(&app)?.is_some())
+}
+
+fn require_github_token<R: Runtime>(app: &AppHandle<R>) -> Result<String, AppError> {
+    onboarding::load_github_token(app)?
+        .map(|t| t.access_token)
+        .ok_or_else(|| AppError::Message("not signed in to github".into()))
+}
+
+#[tauri::command]
+pub async fn github_fetch_user<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<provider_github::GitHubUser, AppError> {
+    let token = require_github_token(&app)?;
+    Ok(provider_github::fetch_user(&token).await?)
+}
+
+#[tauri::command]
+pub async fn github_list_repos<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<Vec<provider_github::GitHubRepo>, AppError> {
+    let token = require_github_token(&app)?;
+    Ok(provider_github::list_user_repos(&token).await?)
 }
 
 fn map_err<E: std::fmt::Display>(e: E) -> AppError {

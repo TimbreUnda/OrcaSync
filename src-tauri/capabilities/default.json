@@ -8,6 +8,8 @@
     "dialog:default",
     "fs:default",
     "store:default",
-    "log:default"
+    "log:default",
+    "opener:default",
+    "opener:allow-open-url"
   ]
 }

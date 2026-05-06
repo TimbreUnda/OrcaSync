@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   getOnboardingDraft,
   listProviderKinds,
@@ -7,6 +8,8 @@ import {
   type ProviderKind,
   type ProviderKindInfo,
 } from '../ipc'
+
+const router = useRouter()
 
 type IconKey = 'hub' | 'git' | 'drive' | 'nas'
 
@@ -56,6 +59,13 @@ async function select(id: ProviderKind) {
     selected.value = draft.kind
   } catch {
     selected.value = previous
+  }
+}
+
+function onContinue() {
+  if (!selected.value) return
+  if (selected.value === 'github') {
+    router.push('/auth/github')
   }
 }
 </script>
@@ -198,7 +208,7 @@ async function select(id: ProviderKind) {
 
       <div class="os-footer">
         <button class="os-btn" type="button">Back</button>
-        <button class="os-btn os-btn-primary" type="button" :disabled="!canContinue" :style="{ opacity: canContinue ? 1 : 0.5 }">
+        <button class="os-btn os-btn-primary" type="button" :disabled="!canContinue" :style="{ opacity: canContinue ? 1 : 0.5 }" @click="onContinue">
           Continue
           <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
             <path d="M3 8h10M9 4l4 4-4 4" />

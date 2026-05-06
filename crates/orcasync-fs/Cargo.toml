@@ -9,6 +9,7 @@ description = "OrcaSlicer profile directory discovery and filesystem watching."
 [dependencies]
 orcasync-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

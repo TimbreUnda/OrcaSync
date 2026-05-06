@@ -19,6 +19,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::greet,
             commands::default_profile_dir,
+            commands::scan_local_manifest,
+            commands::local_sync_diff,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OrcaSync");

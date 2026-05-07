@@ -52,11 +52,6 @@ const router = createRouter({
       component: () => import('../views/ProgressView.vue'),
     },
     {
-      path: '/profiles',
-      name: 'profiles',
-      component: () => import('../views/ProfilesView.vue'),
-    },
-    {
       path: '/history',
       name: 'history',
       component: () => import('../views/HistoryView.vue'),

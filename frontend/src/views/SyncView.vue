@@ -7,7 +7,9 @@ import {
   hostLabel,
   listHistory,
   type HistoryEvent,
+  type ManifestEntry,
   type OnboardingDraft,
+  type ProfileKind,
   type SyncStatus,
 } from '../ipc'
 import AppShell from '../components/AppShell.vue'
@@ -183,6 +185,77 @@ const counts = computed(() => {
   return m
 })
 
+type ChangeKind = 'add' | 'mod' | 'del'
+interface PendingChange {
+  kind: ChangeKind
+  entry: ManifestEntry
+}
+
+const entryKey = (e: { kind: string; id: string }) => `${e.kind}/${e.id}`
+
+const pendingChanges = computed<PendingChange[]>(() => {
+  const s = status.value
+  if (!s) return []
+  const local = s.local.manifest?.entries ?? []
+  const remote = s.remote.manifest?.entries ?? []
+  const remoteMap = new Map(remote.map((e) => [entryKey(e), e]))
+  const localMap = new Map(local.map((e) => [entryKey(e), e]))
+  const out: PendingChange[] = []
+  for (const e of local) {
+    const r = remoteMap.get(entryKey(e))
+    if (!r) out.push({ kind: 'add', entry: e })
+    else if (r.content_hash !== e.content_hash) out.push({ kind: 'mod', entry: e })
+  }
+  for (const e of remote) {
+    if (!localMap.has(entryKey(e))) out.push({ kind: 'del', entry: e })
+  }
+  return out
+})
+
+const KIND_LABELS: Record<ProfileKind, string> = {
+  printer: 'Printers',
+  filament: 'Filaments',
+  process: 'Process',
+}
+
+interface KindStat {
+  kind: ProfileKind
+  label: string
+  value: number
+  added: number
+  modified: number
+  removed: number
+}
+
+const kindStats = computed<KindStat[]>(() => {
+  const kinds: ProfileKind[] = ['printer', 'filament', 'process']
+  return kinds.map((k) => {
+    const changes = pendingChanges.value.filter((c) => c.entry.kind === k)
+    return {
+      kind: k,
+      label: KIND_LABELS[k],
+      value: counts.value[k],
+      added: changes.filter((c) => c.kind === 'add').length,
+      modified: changes.filter((c) => c.kind === 'mod').length,
+      removed: changes.filter((c) => c.kind === 'del').length,
+    }
+  })
+})
+
+function changeBadgeLabel(k: ChangeKind) {
+  return k === 'add' ? 'added' : k === 'mod' ? 'modified' : 'removed'
+}
+
+function statSummary(s: KindStat): { tone: '' | 'ok' | 'warn' | 'err'; text: string } {
+  const parts: string[] = []
+  if (s.added) parts.push(`${s.added} added`)
+  if (s.modified) parts.push(`${s.modified} modified`)
+  if (s.removed) parts.push(`${s.removed} removed`)
+  if (!parts.length) return { tone: '', text: 'in sync' }
+  const tone: 'ok' | 'warn' | 'err' = s.modified ? 'warn' : s.removed ? 'err' : 'ok'
+  return { tone, text: parts.join(' · ') }
+}
+
 const reasonBg = computed(() => {
   if (isSynced.value) return 'var(--ok-soft)'
   if (state.value === 'first-time') return 'var(--bg-sunk)'
@@ -334,11 +407,47 @@ function onDownload() {
         </button>
       </div>
 
-      <div class="footer-stats">
-        <span><span class="os-mono stat-num">{{ counts.printer }}</span> printers</span>
-        <span><span class="os-mono stat-num">{{ counts.filament }}</span> filaments</span>
-        <span><span class="os-mono stat-num">{{ counts.process }}</span> processes</span>
-        <span style="flex: 1" />
+      <div class="stat-grid">
+        <div v-for="s in kindStats" :key="s.kind" class="os-card stat-card">
+          <div class="os-h3 stat-label">{{ s.label }}</div>
+          <div class="os-mono stat-value">{{ s.value }}</div>
+          <div class="stat-sub">
+            <span v-if="statSummary(s).tone" class="os-dot" :class="`os-dot-${statSummary(s).tone}`" />
+            <span class="os-muted">{{ statSummary(s).text }}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="os-card pending-card">
+        <div class="pending-head">
+          <span class="os-h2">Pending local changes</span>
+          <span class="os-faint pending-count">
+            {{ pendingChanges.length || 'none' }}
+          </span>
+        </div>
+        <div v-if="pendingChanges.length === 0" class="pending-empty os-faint">
+          No differences between local profiles and the remote backup.
+        </div>
+        <div v-else class="os-list">
+          <div
+            v-for="c in pendingChanges"
+            :key="`${c.kind}/${c.entry.kind}/${c.entry.id}`"
+            class="os-list-row"
+          >
+            <span class="os-badge" :class="`os-badge-${c.kind}`">{{ changeBadgeLabel(c.kind) }}</span>
+            <div style="flex: 1; min-width: 0">
+              <div class="pending-name">{{ c.entry.id }}</div>
+              <div class="os-faint pending-sub">
+                <span class="os-mono">{{ KIND_LABELS[c.entry.kind] }}</span>
+                <span> · </span>
+                <span class="os-mono pending-hash">{{ c.entry.content_hash.slice(0, 8) }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="footer-meta">
         <span class="os-faint">Auto-check every 30 min</span>
       </div>
     </div>
@@ -535,17 +644,69 @@ function onDownload() {
 .action-tile.emphasis .action-sub {
   opacity: 0.9;
 }
-.footer-stats {
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin-top: 18px;
+}
+.stat-card {
+  padding: 14px;
+}
+.stat-label {
+  margin-bottom: 10px;
+}
+.stat-value {
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
+.stat-sub {
   display: flex;
-  gap: 18px;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 11.5px;
+}
+.pending-card {
+  margin-top: 12px;
+  padding: 0;
+}
+.pending-head {
+  display: flex;
+  align-items: center;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.pending-count {
+  margin-left: 8px;
+  font-size: 11.5px;
+}
+.pending-empty {
+  padding: 18px 16px;
+  font-size: 12.5px;
+}
+.pending-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pending-sub {
+  font-size: 11px;
+  margin-top: 2px;
+}
+.pending-hash {
+  font-size: 10.5px;
+}
+.footer-meta {
+  display: flex;
+  justify-content: flex-end;
   padding: 14px 4px 0;
   border-top: 1px solid var(--line);
   margin-top: 18px;
   font-size: 12px;
-  color: var(--text-muted);
-}
-.stat-num {
-  color: var(--text);
-  font-weight: 600;
 }
 </style>

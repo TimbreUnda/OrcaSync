@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use orcasync_core::{Manifest, ManifestDiff, ProfileKind, ProfileSet};
-use orcasync_providers::{HistoryEvent, OnboardingDraft, ProviderConfig, ProviderKind, SyncStatus};
+use orcasync_providers::{
+    HistoryAnchor, HistoryEvent, OnboardingDraft, ProviderConfig, ProviderKind, SyncStatus,
+};
 use provider_localfs::LocalFsProvider;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Runtime, State};
@@ -338,6 +340,15 @@ pub async fn start_download<R: Runtime>(
 pub async fn cancel_sync(sync: State<'_, Sync>) -> Result<(), AppError> {
     sync.cancel().await;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn rollback_to_history<R: Runtime>(
+    app: AppHandle<R>,
+    sync: State<'_, Sync>,
+    anchor: HistoryAnchor,
+) -> Result<(), AppError> {
+    crate::sync::run_rollback(app, sync.inner(), anchor).await
 }
 
 // ---------------------------------------------------------------------------

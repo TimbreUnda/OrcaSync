@@ -16,6 +16,12 @@ use uuid::Uuid;
 /// pruned by providers when writing, so the file stays small.
 pub const HISTORY_LIMIT: usize = 200;
 
+/// Maximum number of history entries that retain a restorable snapshot.
+/// Older entries stay in the log but their `anchor` is dropped (or, for
+/// folder-based providers, the snapshot dir is pruned). Keeps disk usage
+/// bounded for providers that copy bytes per snapshot.
+pub const HISTORY_SNAPSHOT_LIMIT: usize = 20;
+
 /// Path to the history file inside the configured remote root. Providers
 /// store a JSON array of `HistoryEvent` here.
 pub const HISTORY_PATH: &str = ".orcasync/history.json";
@@ -25,6 +31,10 @@ pub const HISTORY_PATH: &str = ".orcasync/history.json";
 pub enum HistoryDirection {
     Upload,
     Init,
+    /// Local-side restore from a past snapshot — recorded for auditability.
+    /// The remote is unchanged by a rollback; only the history file gains
+    /// this entry.
+    Rollback,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +48,22 @@ pub struct HistoryEvent {
     pub success: bool,
     #[serde(default)]
     pub message: Option<String>,
+    /// Per-provider pointer to a restorable past state. `None` for events
+    /// written before rollback was added, for the very first commit on a
+    /// git remote (no parent to roll back to), and for failed uploads.
+    #[serde(default)]
+    pub anchor: Option<HistoryAnchor>,
+}
+
+/// Per-provider pointer to a past remote state that can be restored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum HistoryAnchor {
+    /// Git commit SHA — works for both GitHub and the future Git provider.
+    Git { sha: String },
+    /// Path (relative to the provider root) of a snapshot directory that
+    /// mirrors the remote tree at the time the event was created.
+    Folder { path: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -261,6 +287,28 @@ pub trait SyncProvider: Send + Sync {
     /// been wired up yet.
     async fn read_remote_set(&self) -> Result<Option<ProfileSet>, ProviderError> {
         Ok(None)
+    }
+
+    /// Read the remote profile set as it existed at `anchor`. Used by the
+    /// rollback flow — the orchestrator then writes the returned set to the
+    /// local OrcaSlicer profile dir, the same way `download` does.
+    async fn read_remote_set_at(
+        &self,
+        _anchor: &HistoryAnchor,
+        _ctx: &SyncCtx,
+    ) -> Result<ProfileSet, ProviderError> {
+        Err(ProviderError::Other(anyhow::anyhow!(
+            "rollback not supported by this provider"
+        )))
+    }
+
+    /// Append history events without otherwise touching the remote. Used by
+    /// rollback to record "this device restored to <event>" so the timeline
+    /// reflects the action. Default impl errors so providers must opt in.
+    async fn append_history(&self, _events: &[HistoryEvent]) -> Result<(), ProviderError> {
+        Err(ProviderError::Other(anyhow::anyhow!(
+            "appending history not supported by this provider"
+        )))
     }
 }
 

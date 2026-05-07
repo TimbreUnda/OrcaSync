@@ -38,6 +38,7 @@ pub fn run() {
             commands::start_upload,
             commands::start_download,
             commands::cancel_sync,
+            commands::rollback_to_history,
             commands::host_label,
             commands::list_history,
             commands::get_app_settings,

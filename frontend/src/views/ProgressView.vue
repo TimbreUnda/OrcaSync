@@ -12,7 +12,11 @@ const route = useRoute()
 const direction = computed<'upload' | 'download'>(() =>
   route.query.dir === 'download' ? 'download' : 'upload',
 )
-const verb = computed(() => (direction.value === 'upload' ? 'Uploading' : 'Downloading'))
+const isRollback = computed(() => route.query.mode === 'rollback')
+const verb = computed(() => {
+  if (isRollback.value) return 'Restoring'
+  return direction.value === 'upload' ? 'Uploading' : 'Downloading'
+})
 
 const done = ref(0)
 const total = ref(0)
@@ -32,12 +36,20 @@ const steps = ref<Step[]>([
   { key: 'auth', label: 'Authenticate', state: 'current' },
   {
     key: 'pack',
-    label: direction.value === 'upload' ? 'Pack local files' : 'Fetch remote files',
+    label: isRollback.value
+      ? 'Read snapshot'
+      : direction.value === 'upload'
+        ? 'Pack local files'
+        : 'Fetch remote files',
     state: 'pending',
   },
   {
     key: 'xfer',
-    label: direction.value === 'upload' ? 'Upload to remote' : 'Write to local folder',
+    label: isRollback.value
+      ? 'Restore to local folder'
+      : direction.value === 'upload'
+        ? 'Upload to remote'
+        : 'Write to local folder',
     state: 'pending',
   },
   { key: 'verify', label: 'Verify and finalize', state: 'pending' },

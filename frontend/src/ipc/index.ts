@@ -175,13 +175,20 @@ export const startUpload = () => invoke<void>('start_upload')
 export const startDownload = () => invoke<void>('start_download')
 export const cancelSync = () => invoke<void>('cancel_sync')
 
+export type HistoryAnchor =
+  | { kind: 'git'; sha: string }
+  | { kind: 'folder'; path: string }
+
+export const rollbackToHistory = (anchor: HistoryAnchor) =>
+  invoke<void>('rollback_to_history', { anchor })
+
 // ---------------------------------------------------------------------------
 // Host, history, app settings
 // ---------------------------------------------------------------------------
 
 export const hostLabel = () => invoke<string>('host_label')
 
-export type HistoryDirection = 'upload' | 'init'
+export type HistoryDirection = 'upload' | 'init' | 'rollback'
 
 export interface HistoryEvent {
   id: string
@@ -192,6 +199,7 @@ export interface HistoryEvent {
   provider: ProviderKind
   success: boolean
   message: string | null
+  anchor?: HistoryAnchor | null
 }
 
 export const listHistory = () => invoke<HistoryEvent[]>('list_history')

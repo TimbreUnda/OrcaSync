@@ -27,4 +27,6 @@ git2 = { version = "0.19", default-features = false, features = [
 directories.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }

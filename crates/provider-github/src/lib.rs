@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use git2::{Cred, RemoteCallbacks, Repository};
 use orcasync_core::{Profile, ProfileKind, ProfileSet};
 use orcasync_providers::{
-    merge_history, HistoryEvent, ProgressEvent, ProviderError, SideStatus, SyncCtx, SyncProvider,
-    SyncReport, SyncStatus, HISTORY_PATH,
+    merge_history, HistoryAnchor, HistoryEvent, ProgressEvent, ProviderError, SideStatus, SyncCtx,
+    SyncProvider, SyncReport, SyncStatus, HISTORY_PATH,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,9 @@ pub struct GitHubProvider {
     pub branch: String,
     pub token: String,
     pub repo_dir: PathBuf,
+    /// Remote URL. Defaults to `https://github.com/<owner>/<name>.git`;
+    /// tests override with `with_remote_url` to point at a local bare repo.
+    remote_url_override: Option<String>,
 }
 
 impl GitHubProvider {
@@ -37,7 +40,16 @@ impl GitHubProvider {
             branch: branch.into(),
             token: token.into(),
             repo_dir: repo_dir.into(),
+            remote_url_override: None,
         }
+    }
+
+    /// Override the remote URL — primarily for tests against a local bare
+    /// repo, where `file://` URLs let us exercise the libgit2 paths
+    /// without hitting github.com.
+    pub fn with_remote_url(mut self, url: impl Into<String>) -> Self {
+        self.remote_url_override = Some(url.into());
+        self
     }
 
     /// Default location for OrcaSync's managed clones. `~/.local/share/...`
@@ -54,6 +66,9 @@ impl GitHubProvider {
     }
 
     fn remote_url(&self) -> String {
+        if let Some(url) = &self.remote_url_override {
+            return url.clone();
+        }
         format!("https://github.com/{}/{}.git", self.owner, self.name)
     }
 }
@@ -109,21 +124,10 @@ fn fetch_remote(repo: &Repository, branch: &str, token: &str) -> Result<bool, gi
     }
 }
 
-fn read_remote_profiles(
+fn read_profiles_from_tree(
     repo: &Repository,
-    branch: &str,
-) -> Result<Option<(ProfileSet, chrono::DateTime<chrono::Utc>)>, ProviderError> {
-    let refname = format!("refs/remotes/origin/{branch}");
-    let reference = match repo.find_reference(&refname) {
-        Ok(r) => r,
-        Err(_) => return Ok(None),
-    };
-    let commit = reference.peel_to_commit().map_err(map_git)?;
-    let when = commit.time();
-    let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(when.seconds(), 0)
-        .unwrap_or_else(chrono::Utc::now);
-    let tree = commit.tree().map_err(map_git)?;
-
+    tree: &git2::Tree,
+) -> Result<ProfileSet, ProviderError> {
     let mut set = ProfileSet::default();
     for kind in ProfileKind::ALL {
         let entry = match tree.get_path(Path::new(kind.dir())) {
@@ -153,7 +157,40 @@ fn read_remote_profiles(
             set.profiles.push(profile);
         }
     }
+    Ok(set)
+}
+
+fn read_remote_profiles(
+    repo: &Repository,
+    branch: &str,
+) -> Result<Option<(ProfileSet, chrono::DateTime<chrono::Utc>)>, ProviderError> {
+    let refname = format!("refs/remotes/origin/{branch}");
+    let reference = match repo.find_reference(&refname) {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    let commit = reference.peel_to_commit().map_err(map_git)?;
+    let when = commit.time();
+    let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(when.seconds(), 0)
+        .unwrap_or_else(chrono::Utc::now);
+    let tree = commit.tree().map_err(map_git)?;
+    let set = read_profiles_from_tree(repo, &tree)?;
     Ok(Some((set, dt)))
+}
+
+fn read_profiles_at_sha(
+    repo: &Repository,
+    sha: &str,
+) -> Result<ProfileSet, ProviderError> {
+    let oid = git2::Oid::from_str(sha)
+        .map_err(|e| ProviderError::InvalidConfig(format!("bad commit sha {sha}: {e}")))?;
+    let commit = repo
+        .find_commit(oid)
+        .map_err(|_| ProviderError::Other(anyhow::anyhow!(
+            "commit {sha} not found locally — it may have been pruned from the remote"
+        )))?;
+    let tree = commit.tree().map_err(map_git)?;
+    read_profiles_from_tree(repo, &tree)
 }
 
 fn build_tree(
@@ -224,13 +261,16 @@ fn read_history_from_tree(
         .map_err(|e| ProviderError::Other(anyhow::anyhow!("parse history.json: {e}")))
 }
 
+/// Returns the parent commit SHA — the state immediately before this
+/// upload. Used as the rollback anchor on the resulting HistoryEvent.
+/// Returns `None` for the very first commit on an empty remote.
 fn commit_and_push(
     repo: &Repository,
     branch: &str,
     tree_oid: git2::Oid,
     token: &str,
     msg: &str,
-) -> Result<(), ProviderError> {
+) -> Result<Option<String>, ProviderError> {
     let tree = repo.find_tree(tree_oid).map_err(map_git)?;
     let sig = git2::Signature::now("OrcaSync", "noreply@orcasync.app").map_err(map_git)?;
 
@@ -238,6 +278,7 @@ fn commit_and_push(
         .find_reference(&format!("refs/remotes/origin/{branch}"))
         .ok()
         .and_then(|r| r.peel_to_commit().ok());
+    let parent_sha = parent_commit.as_ref().map(|c| c.id().to_string());
     let parents: Vec<&git2::Commit> = parent_commit.iter().collect();
 
     let local_ref = format!("refs/heads/{branch}");
@@ -252,7 +293,7 @@ fn commit_and_push(
     remote
         .push(&[&refspec], Some(&mut push_opts))
         .map_err(map_git)?;
-    Ok(())
+    Ok(parent_sha)
 }
 
 #[async_trait]
@@ -360,10 +401,31 @@ impl SyncProvider for GitHubProvider {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(ProviderError::Other(anyhow::anyhow!("cancelled")));
             }
+            // Capture the parent SHA up front so we can anchor the new
+            // history event to "the state immediately before this upload".
+            let parent_sha = repo
+                .find_reference(&format!("refs/remotes/origin/{branch}"))
+                .ok()
+                .and_then(|r| r.peel_to_commit().ok())
+                .map(|c| c.id().to_string());
+
+            let mut annotated: Vec<HistoryEvent> = Vec::with_capacity(history_owned.len());
+            let mut anchored = false;
+            for ev in history_owned {
+                let mut ev = ev.clone();
+                if ev.success && !anchored {
+                    if let Some(sha) = parent_sha.clone() {
+                        ev.anchor = Some(HistoryAnchor::Git { sha });
+                        anchored = true;
+                    }
+                }
+                annotated.push(ev);
+            }
+
             let existing_history = read_history_from_tree(&repo, &branch).unwrap_or_default();
-            let merged = merge_history(existing_history, &history_owned);
+            let merged = merge_history(existing_history, &annotated);
             let tree_oid = build_tree(&repo, &profiles_owned, &merged)?;
-            commit_and_push(
+            let _new_parent = commit_and_push(
                 &repo,
                 &branch,
                 tree_oid,
@@ -409,6 +471,99 @@ impl SyncProvider for GitHubProvider {
         })
         .await
         .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?
+    }
+
+    async fn append_history(&self, events: &[HistoryEvent]) -> Result<(), ProviderError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        if self.token.is_empty() {
+            return Err(ProviderError::Auth("missing github token".into()));
+        }
+        let repo_dir = self.repo_dir.clone();
+        let remote_url = self.remote_url();
+        let branch = self.branch.clone();
+        let token = self.token.clone();
+        let events_owned: Vec<HistoryEvent> = events.to_vec();
+
+        tokio::task::spawn_blocking(move || -> Result<(), ProviderError> {
+            let repo = open_or_init(&repo_dir, &remote_url).map_err(map_git)?;
+            let _ = fetch_remote(&repo, &branch, &token).map_err(map_git)?;
+            // Reuse existing tree builder: read current profiles + history,
+            // merge in the new events, write a tree that preserves the
+            // profile contents and updates history.json.
+            let current_set = read_remote_profiles(&repo, &branch)?
+                .map(|(set, _)| set)
+                .unwrap_or_default();
+            let existing_history =
+                read_history_from_tree(&repo, &branch).unwrap_or_default();
+            let merged = merge_history(existing_history, &events_owned);
+            let tree_oid = build_tree(&repo, &current_set, &merged)?;
+            let _ = commit_and_push(
+                &repo,
+                &branch,
+                tree_oid,
+                &token,
+                "OrcaSync rollback — history note",
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?
+    }
+
+    async fn read_remote_set_at(
+        &self,
+        anchor: &HistoryAnchor,
+        ctx: &SyncCtx,
+    ) -> Result<ProfileSet, ProviderError> {
+        let sha = match anchor {
+            HistoryAnchor::Git { sha } => sha.clone(),
+            HistoryAnchor::Folder { .. } => {
+                return Err(ProviderError::InvalidConfig(
+                    "this history entry has a folder anchor; github cannot restore it".into(),
+                ));
+            }
+        };
+        ctx.emit(ProgressEvent::Auth);
+        if self.token.is_empty() {
+            return Err(ProviderError::Auth("missing github token".into()));
+        }
+        ctx.emit(ProgressEvent::Pack { total: 0 });
+
+        let repo_dir = self.repo_dir.clone();
+        let remote_url = self.remote_url();
+        let branch = self.branch.clone();
+        let token = self.token.clone();
+        let cancel = ctx.cancel_flag();
+
+        let set = tokio::task::spawn_blocking(move || -> Result<ProfileSet, ProviderError> {
+            let repo = open_or_init(&repo_dir, &remote_url).map_err(map_git)?;
+            // Best-effort fetch so older commits still on the branch are
+            // brought in, then look up the commit by SHA directly.
+            let _ = fetch_remote(&repo, &branch, &token).map_err(map_git)?;
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ProviderError::Other(anyhow::anyhow!("cancelled")));
+            }
+            read_profiles_at_sha(&repo, &sha)
+        })
+        .await
+        .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))??;
+
+        let total = set.profiles.len() as u32;
+        for (i, p) in set.profiles.iter().enumerate() {
+            if ctx.is_cancelled() {
+                return Err(ProviderError::Other(anyhow::anyhow!("cancelled")));
+            }
+            ctx.emit(ProgressEvent::Transfer {
+                done: (i + 1) as u32,
+                total,
+                file: p.relative_path(),
+            });
+        }
+        ctx.emit(ProgressEvent::Verify);
+        ctx.emit(ProgressEvent::Done);
+        Ok(set)
     }
 
     async fn download(&self, ctx: &SyncCtx) -> Result<ProfileSet, ProviderError> {
@@ -838,6 +993,7 @@ pub async fn list_user_repos(token: &str) -> Result<Vec<GitHubRepo>, ProviderErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[tokio::test]
     async fn validate_repo_accepts_owner_name() {
@@ -851,6 +1007,125 @@ mod tests {
         assert!(validate_repo("just-a-name").await.is_err());
         assert!(validate_repo("a/b/c").await.is_err());
         assert!(validate_repo("/x").await.is_err());
+    }
+
+    /// End-to-end exercise of the libgit2 path against a local bare repo.
+    /// Skips network. Verifies upload→upload→rollback round-trip and that
+    /// the parent-SHA anchor written on upload N actually resolves to the
+    /// state from upload N-1.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rollback_roundtrip_against_bare_repo() {
+        use orcasync_core::{Profile, ProfileKind, ProfileSet};
+        use orcasync_providers::{
+            HistoryAnchor, HistoryDirection, HistoryEvent, ProviderKind, SyncCtx, SyncProvider,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("upstream.git");
+        // Create the upstream as a bare repo. libgit2 push needs a real
+        // bare repo on the other end of the wire (file:// or local path).
+        git2::Repository::init_bare(&bare).unwrap();
+        // libgit2 accepts an absolute local path directly as the remote URL
+        // on every platform, which avoids the file:// URL bikeshed on
+        // Windows (drive-letter paths trip the parser).
+        let bare_url = bare.display().to_string();
+
+        let clone_dir = tmp.path().join("clone");
+        let provider = GitHubProvider::new(
+            "test-owner",
+            "test-repo",
+            "main",
+            // file:// transport doesn't auth-check, but the upload path
+            // bails on empty token. Provide any non-empty value.
+            "fake-token",
+            clone_dir,
+        )
+        .with_remote_url(&bare_url);
+
+        let ctx = SyncCtx::noop();
+
+        // Upload v1.
+        let mut set_v1 = ProfileSet::default();
+        set_v1.profiles.push(
+            Profile::from_body("p1".into(), ProfileKind::Printer, json!({"v": 1})).unwrap(),
+        );
+        let ev1 = HistoryEvent {
+            id: uuid::Uuid::new_v4(),
+            dir: HistoryDirection::Init,
+            at: chrono::Utc::now(),
+            host: "h1".into(),
+            files: 1,
+            provider: ProviderKind::GitHub,
+            success: true,
+            message: None,
+            anchor: None,
+        };
+        provider.upload(&set_v1, &[ev1], &ctx).await.unwrap();
+
+        // Upload v2.
+        let mut set_v2 = ProfileSet::default();
+        set_v2.profiles.push(
+            Profile::from_body("p1".into(), ProfileKind::Printer, json!({"v": 2})).unwrap(),
+        );
+        let ev2 = HistoryEvent {
+            id: uuid::Uuid::new_v4(),
+            dir: HistoryDirection::Upload,
+            at: chrono::Utc::now(),
+            host: "h1".into(),
+            files: 1,
+            provider: ProviderKind::GitHub,
+            success: true,
+            message: None,
+            anchor: None,
+        };
+        provider.upload(&set_v2, &[ev2], &ctx).await.unwrap();
+
+        // History should now contain both events; the v2 event should have
+        // a Git anchor pointing at the parent of v2 (= v1's commit).
+        let hist = provider.read_history().await.unwrap();
+        assert_eq!(hist.len(), 2, "expected two history entries: {hist:#?}");
+        let v2 = hist
+            .iter()
+            .find(|e| e.dir == HistoryDirection::Upload)
+            .expect("upload event present");
+        let anchor = v2.anchor.clone().expect("v2 should have Git anchor");
+        let HistoryAnchor::Git { sha } = &anchor else {
+            panic!("expected Git anchor, got {anchor:?}");
+        };
+        assert_eq!(sha.len(), 40, "sha should be a full 40-char hex");
+
+        // Roll back via the anchor — should yield v1's profile body.
+        let restored = provider.read_remote_set_at(&anchor, &ctx).await.unwrap();
+        assert_eq!(restored.profiles.len(), 1);
+        assert_eq!(restored.profiles[0].body["v"], 1);
+
+        // append_history should let rollback record itself without losing
+        // the profile contents.
+        let rollback_event = HistoryEvent {
+            id: uuid::Uuid::new_v4(),
+            dir: HistoryDirection::Rollback,
+            at: chrono::Utc::now(),
+            host: "h1".into(),
+            files: 1,
+            provider: ProviderKind::GitHub,
+            success: true,
+            message: Some("test rollback".into()),
+            anchor: Some(anchor),
+        };
+        provider
+            .append_history(&[rollback_event])
+            .await
+            .unwrap();
+
+        let after = provider.read_history().await.unwrap();
+        assert_eq!(after.len(), 3);
+        assert!(after.iter().any(|e| e.dir == HistoryDirection::Rollback));
+
+        // And the current remote set is still v2 — append_history must not
+        // have clobbered the profiles.
+        let current = provider.read_remote_set().await.unwrap().unwrap();
+        assert_eq!(current.profiles.len(), 1);
+        assert_eq!(current.profiles[0].body["v"], 2);
     }
 
     #[tokio::test]

@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use orcasync_core::{ProfileKind, ProfileSet};
 use orcasync_providers::{
-    HistoryDirection, HistoryEvent, ProgressEvent, ProviderConfig, ProviderKind, SyncCtx,
-    SyncProvider, SyncStatus,
+    HistoryAnchor, HistoryDirection, HistoryEvent, ProgressEvent, ProviderConfig, ProviderKind,
+    SyncCtx, SyncProvider, SyncStatus,
 };
 use provider_github::GitHubProvider;
 use provider_localfs::LocalFsProvider;
@@ -204,6 +204,7 @@ async fn run_upload_inner<R: Runtime>(
         provider: kind,
         success: true,
         message: None,
+        anchor: None,
     };
 
     let ctx = make_ctx(app, cancel);
@@ -243,6 +244,73 @@ async fn run_download_inner<R: Runtime>(
     Ok(())
 }
 
+pub async fn run_rollback<R: Runtime>(
+    app: AppHandle<R>,
+    sync: &Sync,
+    anchor: HistoryAnchor,
+) -> Result<(), AppError> {
+    let cancel = sync.begin().await?;
+    let result = run_rollback_inner(app.clone(), cancel.clone(), anchor).await;
+    sync.end().await;
+    if let Err(e) = &result {
+        let _ = app.emit(
+            PROGRESS_EVENT,
+            ProgressEvent::Failed {
+                message: e.to_string(),
+            },
+        );
+    }
+    result
+}
+
+async fn run_rollback_inner<R: Runtime>(
+    app: AppHandle<R>,
+    cancel: Arc<AtomicBool>,
+    anchor: HistoryAnchor,
+) -> Result<(), AppError> {
+    let provider = build_provider(&app)?;
+    let kind = provider_kind(&app)?;
+    let ctx = make_ctx(app.clone(), cancel);
+    let set = provider
+        .read_remote_set_at(&anchor, &ctx)
+        .await
+        .map_err(AppError::from)?;
+    let files = set.profiles.len();
+    write_local_profile_set(&app, &set).await?;
+
+    // Record the rollback in the shared remote history. Best-effort —
+    // a failure here doesn't undo the local restore that already
+    // succeeded, so we surface it as a warning, not an error.
+    let event = HistoryEvent {
+        id: Uuid::new_v4(),
+        dir: HistoryDirection::Rollback,
+        at: Utc::now(),
+        host: history::current_host(),
+        files,
+        provider: kind,
+        success: true,
+        message: Some(rollback_message(&anchor)),
+        anchor: Some(anchor),
+    };
+    if let Err(e) = provider.append_history(std::slice::from_ref(&event)).await {
+        eprintln!("orcasync: failed to record rollback in history: {e}");
+    }
+    Ok(())
+}
+
+fn rollback_message(anchor: &HistoryAnchor) -> String {
+    match anchor {
+        HistoryAnchor::Git { sha } => {
+            let short = sha.get(..8).unwrap_or(sha);
+            format!("Restored to commit {short}")
+        }
+        HistoryAnchor::Folder { path } => {
+            let id = path.rsplit('/').next().unwrap_or(path);
+            format!("Restored to snapshot {id}")
+        }
+    }
+}
+
 pub async fn list_history<R: Runtime>(app: &AppHandle<R>) -> Result<Vec<HistoryEvent>, AppError> {
     let provider = build_provider(app)?;
     let mut events = provider.read_history().await.map_err(AppError::from)?;
@@ -250,16 +318,18 @@ pub async fn list_history<R: Runtime>(app: &AppHandle<R>) -> Result<Vec<HistoryE
     Ok(events)
 }
 
-/// Replace the OrcaSlicer profile dir contents with `set`. Files in the
-/// kind directories that aren't in the incoming set are removed; incoming
-/// files are written via tmp+rename.
+/// Replace the OrcaSlicer profile dir contents with `set`. Writes happen
+/// in two phases for crash-safety: first stage every incoming file as
+/// `<id>.json.new` alongside the live file, then once *all* writes have
+/// succeeded, atomically rename them into place and delete files that
+/// aren't in the new set. A failure mid-stage leaves the live tree
+/// untouched (only orphan `.new` files, which we sweep on the next run).
 async fn write_local_profile_set<R: Runtime>(
     app: &AppHandle<R>,
     set: &ProfileSet,
 ) -> Result<(), AppError> {
     let root = settings::effective_profile_dir(app)?;
 
-    // Group incoming by kind so we know which existing files to keep.
     let mut wanted: std::collections::HashMap<ProfileKind, HashSet<String>> =
         std::collections::HashMap::new();
     for p in &set.profiles {
@@ -269,12 +339,81 @@ async fn write_local_profile_set<R: Runtime>(
             .insert(format!("{}.json", p.id));
     }
 
+    // Ensure kind dirs exist.
     for kind in ProfileKind::ALL {
         let dir = root.join(kind.orca_dir());
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(|e| AppError::Message(format!("create_dir_all {}: {e}", dir.display())))?;
-        // Delete files no longer in the set.
+    }
+
+    // Sweep stale `.new` files from a previous interrupted run before we
+    // start staging — otherwise we could rename someone else's leftover
+    // and corrupt unrelated profiles.
+    for kind in ProfileKind::ALL {
+        let dir = root.join(kind.orca_dir());
+        let mut rd = match tokio::fs::read_dir(&dir).await {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        while let Some(entry) = rd
+            .next_entry()
+            .await
+            .map_err(|e| AppError::Message(e.to_string()))?
+        {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.ends_with(".json.new") {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
+    }
+
+    // Phase 1: write every incoming file as `<id>.json.new`. If any fails,
+    // bail before touching the live files.
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(set.profiles.len());
+    let mut stage_err: Option<AppError> = None;
+    for p in &set.profiles {
+        let dir = root.join(p.kind.orca_dir());
+        let final_path = dir.join(format!("{}.json", p.id));
+        let stage_path = dir.join(format!("{}.json.new", p.id));
+        let bytes = match serde_json::to_vec_pretty(&p.body) {
+            Ok(b) => b,
+            Err(e) => {
+                stage_err = Some(AppError::Message(e.to_string()));
+                break;
+            }
+        };
+        if let Err(e) = tokio::fs::write(&stage_path, &bytes).await {
+            stage_err = Some(AppError::Message(format!(
+                "write {}: {e}",
+                stage_path.display()
+            )));
+            break;
+        }
+        staged.push((stage_path, final_path));
+    }
+    if let Some(e) = stage_err {
+        // Roll back staged files; live tree still intact.
+        for (stage_path, _) in &staged {
+            let _ = tokio::fs::remove_file(stage_path).await;
+        }
+        return Err(e);
+    }
+
+    // Phase 2: commit. Per-file rename is atomic on POSIX and on Windows
+    // (NTFS replaces atomically when target exists, since Rust 1.4 uses
+    // ReplaceFile/SetFileInformationByHandle under the hood).
+    for (stage_path, final_path) in &staged {
+        tokio::fs::rename(stage_path, final_path)
+            .await
+            .map_err(|e| AppError::Message(format!("rename {}: {e}", final_path.display())))?;
+    }
+
+    // Phase 3: only after every commit succeeded, delete files that aren't
+    // in the new set.
+    for kind in ProfileKind::ALL {
+        let dir = root.join(kind.orca_dir());
         let empty = HashSet::new();
         let want = wanted.get(&kind).unwrap_or(&empty);
         let mut rd = tokio::fs::read_dir(&dir)
@@ -287,7 +426,7 @@ async fn write_local_profile_set<R: Runtime>(
         {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if !name_str.ends_with(".json") {
+            if !name_str.ends_with(".json") || name_str.ends_with(".json.new") {
                 continue;
             }
             if !want.contains(name_str.as_ref()) {
@@ -296,19 +435,6 @@ async fn write_local_profile_set<R: Runtime>(
         }
     }
 
-    // Write incoming via tmp+rename.
-    for p in &set.profiles {
-        let dir = root.join(p.kind.orca_dir());
-        let final_path = dir.join(format!("{}.json", p.id));
-        let tmp_path = dir.join(format!(".{}.json.tmp", p.id));
-        let bytes = serde_json::to_vec_pretty(&p.body).map_err(|e| AppError::Message(e.to_string()))?;
-        tokio::fs::write(&tmp_path, &bytes)
-            .await
-            .map_err(|e| AppError::Message(format!("write {}: {e}", tmp_path.display())))?;
-        tokio::fs::rename(&tmp_path, &final_path)
-            .await
-            .map_err(|e| AppError::Message(format!("rename {}: {e}", final_path.display())))?;
-    }
     Ok(())
 }
 

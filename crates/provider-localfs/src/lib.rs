@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use orcasync_core::{Manifest, Profile, ProfileKind, ProfileSet};
-use orcasync_providers::{ProviderError, SyncProvider, SyncReport};
+use orcasync_providers::{
+    merge_history, HistoryEvent, ProgressEvent, ProviderError, SideStatus, SyncCtx, SyncProvider,
+    SyncReport, SyncStatus, HISTORY_PATH,
+};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 
@@ -65,6 +68,51 @@ impl LocalFsProvider {
             out.push(p);
         }
         Ok(out)
+    }
+
+    /// Read every profile under the root, ignoring missing kind dirs.
+    async fn read_all(&self) -> Result<ProfileSet, ProviderError> {
+        let mut set = ProfileSet::default();
+        for k in ProfileKind::ALL {
+            set.profiles.extend(self.read_kind(k).await?);
+        }
+        Ok(set)
+    }
+
+    /// Header-only manifest of the remote root. Used by `validate_root`,
+    /// `status`, and the `local_sync_diff` IPC command.
+    pub async fn read_remote_manifest(&self) -> Result<Manifest, ProviderError> {
+        Ok(self.read_all().await?.manifest())
+    }
+
+    fn history_path(&self) -> PathBuf {
+        self.root.join(HISTORY_PATH)
+    }
+
+    async fn read_history_file(&self) -> Result<Vec<HistoryEvent>, ProviderError> {
+        let path = self.history_path();
+        match fs::read(&path).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                ProviderError::Other(anyhow::anyhow!("parse {}: {e}", path.display()))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(io_err(e, &path)),
+        }
+    }
+
+    async fn write_history_file(&self, events: &[HistoryEvent]) -> Result<(), ProviderError> {
+        let path = self.history_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .map_err(|e| io_err(e, parent))?;
+        }
+        let bytes =
+            serde_json::to_vec_pretty(events).map_err(|e| ProviderError::Other(e.into()))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &bytes).await.map_err(|e| io_err(e, &tmp))?;
+        fs::rename(&tmp, &path).await.map_err(|e| io_err(e, &path))?;
+        Ok(())
     }
 
     async fn write_profile(&self, p: &Profile) -> Result<(), ProviderError> {
@@ -125,7 +173,7 @@ pub async fn validate_root(path: &Path) -> Result<RootInfo, ProviderError> {
     };
 
     let provider = LocalFsProvider::new(path.to_path_buf());
-    let existing_manifest = match provider.list().await {
+    let existing_manifest = match provider.read_remote_manifest().await {
         Ok(m) if !m.entries.is_empty() => Some(m),
         _ => None,
     };
@@ -144,32 +192,113 @@ impl SyncProvider for LocalFsProvider {
         "localfs"
     }
 
-    async fn list(&self) -> Result<Manifest, ProviderError> {
-        Ok(self.pull().await?.manifest())
+    async fn status(&self) -> Result<SyncStatus, ProviderError> {
+        // Local side: the OrcaSlicer user dir on this machine.
+        let local_root = orcasync_fs::default_orca_user_dir()
+            .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?;
+        let local_root_for_scan = local_root.clone();
+        let local_set = tokio::task::spawn_blocking(move || {
+            orcasync_fs::scan_profiles(&local_root_for_scan)
+        })
+        .await
+        .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?
+        .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?;
+        let local_manifest = local_set.manifest();
+        let local_manifest_opt =
+            (!local_manifest.entries.is_empty()).then_some(local_manifest);
+        let local_root_for_mtime = local_root.clone();
+        let local_mtime =
+            tokio::task::spawn_blocking(move || orcasync_fs::dir_last_modified(&local_root_for_mtime))
+                .await
+                .ok()
+                .flatten();
+
+        // Remote side: the configured root.
+        let remote_manifest = self.read_remote_manifest().await?;
+        let remote_manifest_opt =
+            (!remote_manifest.entries.is_empty()).then_some(remote_manifest);
+        let root = self.root.clone();
+        let remote_mtime =
+            tokio::task::spawn_blocking(move || orcasync_fs::dir_last_modified(&root))
+                .await
+                .ok()
+                .flatten();
+
+        Ok(SyncStatus {
+            local: SideStatus {
+                last_modified: local_mtime,
+                manifest: local_manifest_opt,
+            },
+            remote: SideStatus {
+                last_modified: remote_mtime,
+                manifest: remote_manifest_opt,
+            },
+        })
     }
 
-    async fn pull(&self) -> Result<ProfileSet, ProviderError> {
-        let mut set = ProfileSet::default();
-        for k in ProfileKind::ALL {
-            set.profiles.extend(self.read_kind(k).await?);
-        }
-        Ok(set)
-    }
+    async fn upload(
+        &self,
+        profiles: &ProfileSet,
+        history_append: &[HistoryEvent],
+        ctx: &SyncCtx,
+    ) -> Result<SyncReport, ProviderError> {
+        ctx.emit(ProgressEvent::Auth);
+        ctx.emit(ProgressEvent::Snapshot);
+        let total = profiles.profiles.len() as u32;
+        ctx.emit(ProgressEvent::Pack { total });
 
-    async fn push(&self, profiles: &ProfileSet) -> Result<SyncReport, ProviderError> {
         self.ensure_dirs()
             .await
             .map_err(|e| io_err(e, &self.root))?;
-        let mut pushed = 0usize;
-        for p in &profiles.profiles {
+
+        let mut count = 0usize;
+        for (i, p) in profiles.profiles.iter().enumerate() {
+            if ctx.is_cancelled() {
+                return Err(ProviderError::Other(anyhow::anyhow!("cancelled")));
+            }
             self.write_profile(p).await?;
-            pushed += 1;
+            count += 1;
+            ctx.emit(ProgressEvent::Transfer {
+                done: (i + 1) as u32,
+                total,
+                file: p.relative_path(),
+            });
         }
-        Ok(SyncReport {
-            pulled: 0,
-            pushed,
-            conflicts: vec![],
-        })
+
+        if !history_append.is_empty() {
+            let existing = self.read_history_file().await.unwrap_or_default();
+            let merged = merge_history(existing, history_append);
+            self.write_history_file(&merged).await?;
+        }
+
+        ctx.emit(ProgressEvent::Verify);
+        ctx.emit(ProgressEvent::Done);
+        Ok(SyncReport { count })
+    }
+
+    async fn read_history(&self) -> Result<Vec<HistoryEvent>, ProviderError> {
+        self.read_history_file().await
+    }
+
+    async fn download(&self, ctx: &SyncCtx) -> Result<ProfileSet, ProviderError> {
+        ctx.emit(ProgressEvent::Auth);
+        ctx.emit(ProgressEvent::Snapshot);
+        let set = self.read_all().await?;
+        let total = set.profiles.len() as u32;
+        ctx.emit(ProgressEvent::Pack { total });
+        for (i, p) in set.profiles.iter().enumerate() {
+            if ctx.is_cancelled() {
+                return Err(ProviderError::Other(anyhow::anyhow!("cancelled")));
+            }
+            ctx.emit(ProgressEvent::Transfer {
+                done: (i + 1) as u32,
+                total,
+                file: p.relative_path(),
+            });
+        }
+        ctx.emit(ProgressEvent::Verify);
+        ctx.emit(ProgressEvent::Done);
+        Ok(set)
     }
 }
 
@@ -195,7 +324,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn roundtrip_push_then_pull() {
+    async fn roundtrip_upload_then_download() {
         let root = tmp_dir();
         let provider = LocalFsProvider::new(&root);
         let mut set = ProfileSet::default();
@@ -207,9 +336,10 @@ mod tests {
             )
             .unwrap(),
         );
-        provider.push(&set).await.unwrap();
+        let ctx = SyncCtx::noop();
+        provider.upload(&set, &[], &ctx).await.unwrap();
 
-        let pulled = provider.pull().await.unwrap();
+        let pulled = provider.download(&ctx).await.unwrap();
         assert_eq!(pulled.profiles.len(), 1);
         assert_eq!(pulled.profiles[0].id, "test-printer");
         assert_eq!(
@@ -235,7 +365,8 @@ mod tests {
         set.profiles.push(
             Profile::from_body("p1".into(), ProfileKind::Printer, json!({"name": "P1"})).unwrap(),
         );
-        provider.push(&set).await.unwrap();
+        let ctx = SyncCtx::noop();
+        provider.upload(&set, &[], &ctx).await.unwrap();
 
         let info = validate_root(&root).await.unwrap();
         assert_eq!(info.existing_manifest.map(|m| m.entries.len()), Some(1));

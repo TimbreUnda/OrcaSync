@@ -1,9 +1,44 @@
 //! `SyncProvider` abstraction. Each backend (GitHub, Google Drive, local/SMB,
 //! ...) implements this trait in its own crate.
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use orcasync_core::{Manifest, ProfileSet};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Maximum number of history entries kept on the remote. Older entries are
+/// pruned by providers when writing, so the file stays small.
+pub const HISTORY_LIMIT: usize = 200;
+
+/// Path to the history file inside the configured remote root. Providers
+/// store a JSON array of `HistoryEvent` here.
+pub const HISTORY_PATH: &str = ".orcasync/history.json";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryDirection {
+    Upload,
+    Init,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryEvent {
+    pub id: Uuid,
+    pub dir: HistoryDirection,
+    pub at: DateTime<Utc>,
+    pub host: String,
+    pub files: usize,
+    pub provider: ProviderKind,
+    pub success: bool,
+    #[serde(default)]
+    pub message: Option<String>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
@@ -109,20 +144,131 @@ pub struct OnboardingDraft {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncReport {
-    pub pulled: usize,
-    pub pushed: usize,
-    pub conflicts: Vec<String>,
+    /// Number of profiles transferred in the direction of the call.
+    pub count: usize,
+}
+
+/// Snapshot of one side of the sync (local or remote) — what `SyncView` needs
+/// to recommend an action. `manifest` is `None` when the side has no data
+/// yet (e.g. first-time sync against an empty remote, or a profile dir that
+/// doesn't exist locally).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SideStatus {
+    pub last_modified: Option<DateTime<Utc>>,
+    pub manifest: Option<Manifest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncStatus {
+    pub local: SideStatus,
+    pub remote: SideStatus,
+}
+
+/// Streamed progress signal for the running upload/download. Variants line
+/// up with the five steps the Progress screen renders.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "step", rename_all = "kebab-case")]
+pub enum ProgressEvent {
+    Auth,
+    /// Pre-transfer snapshot step. Emitted as a no-op for now so the UI's
+    /// step list doesn't need re-plumbing when real snapshots land.
+    Snapshot,
+    Pack {
+        total: u32,
+    },
+    Transfer {
+        done: u32,
+        total: u32,
+        file: String,
+    },
+    Verify,
+    Done,
+    Failed {
+        message: String,
+    },
+}
+
+/// Per-call cancel flag + progress sink. Providers emit through `emit` and
+/// poll `is_cancelled` between long steps; the Tauri shell flips the flag
+/// when the UI cancels.
+#[derive(Clone)]
+pub struct SyncCtx {
+    on_progress: Arc<dyn Fn(ProgressEvent) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl SyncCtx {
+    pub fn new<F>(on_progress: F, cancel: Arc<AtomicBool>) -> Self
+    where
+        F: Fn(ProgressEvent) + Send + Sync + 'static,
+    {
+        Self {
+            on_progress: Arc::new(on_progress),
+            cancel,
+        }
+    }
+
+    pub fn noop() -> Self {
+        Self {
+            on_progress: Arc::new(|_| {}),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn emit(&self, ev: ProgressEvent) {
+        (self.on_progress)(ev);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
 }
 
 #[async_trait]
 pub trait SyncProvider: Send + Sync {
     fn id(&self) -> &str;
 
-    async fn list(&self) -> Result<Manifest, ProviderError>;
+    /// Snapshot current local + remote state. Cheap-ish — called on every
+    /// SyncView mount and "Check now" press.
+    async fn status(&self) -> Result<SyncStatus, ProviderError>;
 
-    async fn pull(&self) -> Result<ProfileSet, ProviderError>;
+    /// Replace the remote with `profiles`. The provider also folds
+    /// `history_append` into the remote history file (keeping at most
+    /// `HISTORY_LIMIT` entries) as part of the same write/commit.
+    async fn upload(
+        &self,
+        profiles: &ProfileSet,
+        history_append: &[HistoryEvent],
+        ctx: &SyncCtx,
+    ) -> Result<SyncReport, ProviderError>;
 
-    async fn push(&self, profiles: &ProfileSet) -> Result<SyncReport, ProviderError>;
+    /// Replace local with the remote. Returns the freshly-fetched profile
+    /// set so the caller can also write it to the OrcaSlicer user dir.
+    async fn download(&self, ctx: &SyncCtx) -> Result<ProfileSet, ProviderError>;
+
+    /// Read the remote history log. Returns an empty vector when the remote
+    /// has no history yet (e.g. fresh repo or pre-history-feature uploads).
+    /// Default impl is `Ok(vec![])` for providers that haven't been wired
+    /// up yet (e.g. Google Drive stub).
+    async fn read_history(&self) -> Result<Vec<HistoryEvent>, ProviderError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Append `events` to `existing`, sort newest-first, and truncate to
+/// `HISTORY_LIMIT`. Shared by every provider's upload path.
+pub fn merge_history(
+    mut existing: Vec<HistoryEvent>,
+    events: &[HistoryEvent],
+) -> Vec<HistoryEvent> {
+    existing.extend(events.iter().cloned());
+    existing.sort_by(|a, b| b.at.cmp(&a.at));
+    existing.truncate(HISTORY_LIMIT);
+    existing
 }
 
 #[cfg(test)]

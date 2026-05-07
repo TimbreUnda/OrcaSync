@@ -1,22 +1,258 @@
-//! GitHub provider — uses git over HTTPS/SSH to commit profile changes.
+//! GitHub provider — uses libgit2 over HTTPS to commit profile changes to a
+//! managed clone of the user's backup repository.
+
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use orcasync_core::{Manifest, ProfileSet};
-use orcasync_providers::{ProviderError, SyncProvider, SyncReport};
+use git2::{Cred, RemoteCallbacks, Repository};
+use orcasync_core::{Profile, ProfileKind, ProfileSet};
+use orcasync_providers::{
+    merge_history, HistoryEvent, ProgressEvent, ProviderError, SideStatus, SyncCtx, SyncProvider,
+    SyncReport, SyncStatus, HISTORY_PATH,
+};
 use serde::{Deserialize, Serialize};
 
 pub struct GitHubProvider {
-    pub repo_url: String,
+    pub owner: String,
+    pub name: String,
     pub branch: String,
+    pub token: String,
+    pub repo_dir: PathBuf,
 }
 
 impl GitHubProvider {
-    pub fn new(repo_url: impl Into<String>, branch: impl Into<String>) -> Self {
+    /// Build a provider against an `owner/name` GitHub repo. Token is used
+    /// as the password for HTTPS basic auth (`x-access-token:<token>`).
+    /// `repo_dir` is the local managed clone path.
+    pub fn new(
+        owner: impl Into<String>,
+        name: impl Into<String>,
+        branch: impl Into<String>,
+        token: impl Into<String>,
+        repo_dir: impl Into<PathBuf>,
+    ) -> Self {
         Self {
-            repo_url: repo_url.into(),
+            owner: owner.into(),
+            name: name.into(),
             branch: branch.into(),
+            token: token.into(),
+            repo_dir: repo_dir.into(),
         }
     }
+
+    /// Default location for OrcaSync's managed clones. `~/.local/share/...`
+    /// on Linux, `%LOCALAPPDATA%\...` on Windows, `~/Library/Application
+    /// Support/...` on macOS.
+    pub fn default_repo_dir(owner: &str, name: &str) -> Result<PathBuf, ProviderError> {
+        let dirs = directories::BaseDirs::new()
+            .ok_or_else(|| ProviderError::Other(anyhow::anyhow!("no data dir")))?;
+        Ok(dirs
+            .data_dir()
+            .join("OrcaSync")
+            .join("repos")
+            .join(format!("{owner}__{name}")))
+    }
+
+    fn remote_url(&self) -> String {
+        format!("https://github.com/{}/{}.git", self.owner, self.name)
+    }
+}
+
+fn map_git(e: git2::Error) -> ProviderError {
+    use git2::ErrorClass::{Http, Net, Ssl};
+    match e.class() {
+        Net | Http | Ssl => ProviderError::Network(e.message().to_string()),
+        git2::ErrorClass::Callback if e.message().contains("auth") => {
+            ProviderError::Auth(e.message().to_string())
+        }
+        _ => ProviderError::Other(anyhow::anyhow!(e.message().to_string())),
+    }
+}
+
+fn open_or_init(repo_dir: &Path, remote_url: &str) -> Result<Repository, git2::Error> {
+    if repo_dir.join(".git").exists() {
+        return Repository::open(repo_dir);
+    }
+    std::fs::create_dir_all(repo_dir)
+        .map_err(|e| git2::Error::from_str(&format!("create_dir_all: {e}")))?;
+    let repo = Repository::init(repo_dir)?;
+    repo.remote("origin", remote_url)?;
+    Ok(repo)
+}
+
+fn auth_callbacks(token: String) -> RemoteCallbacks<'static> {
+    let mut cb = RemoteCallbacks::new();
+    cb.credentials(move |_url, _user, _types| {
+        Cred::userpass_plaintext("x-access-token", &token)
+    });
+    cb
+}
+
+/// Best-effort fetch. An empty remote (newly-created repo with no commits)
+/// returns a "couldn't find remote ref" / "empty repo" error from libgit2;
+/// we swallow it so callers can treat that as "remote has no manifest yet".
+fn fetch_remote(repo: &Repository, branch: &str, token: &str) -> Result<bool, git2::Error> {
+    let mut remote = repo.find_remote("origin")?;
+    let mut opts = git2::FetchOptions::new();
+    opts.remote_callbacks(auth_callbacks(token.to_string()));
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    match remote.fetch(&[&refspec], Some(&mut opts), None) {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            let msg = e.message().to_lowercase();
+            if msg.contains("empty") || msg.contains("not found") || msg.contains("no such ref") {
+                Ok(false)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+fn read_remote_profiles(
+    repo: &Repository,
+    branch: &str,
+) -> Result<Option<(ProfileSet, chrono::DateTime<chrono::Utc>)>, ProviderError> {
+    let refname = format!("refs/remotes/origin/{branch}");
+    let reference = match repo.find_reference(&refname) {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    let commit = reference.peel_to_commit().map_err(map_git)?;
+    let when = commit.time();
+    let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(when.seconds(), 0)
+        .unwrap_or_else(chrono::Utc::now);
+    let tree = commit.tree().map_err(map_git)?;
+
+    let mut set = ProfileSet::default();
+    for kind in ProfileKind::ALL {
+        let entry = match tree.get_path(Path::new(kind.dir())) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let obj = entry.to_object(repo).map_err(map_git)?;
+        let subtree = match obj.as_tree() {
+            Some(t) => t.clone(),
+            None => continue,
+        };
+        for sub in subtree.iter() {
+            let name = sub.name().unwrap_or("");
+            if !name.ends_with(".json") {
+                continue;
+            }
+            let id = name.trim_end_matches(".json").to_string();
+            let blob_obj = sub.to_object(repo).map_err(map_git)?;
+            let blob = match blob_obj.as_blob() {
+                Some(b) => b.clone(),
+                None => continue,
+            };
+            let body: serde_json::Value = serde_json::from_slice(blob.content())
+                .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?;
+            let profile = Profile::from_body(id, kind, body)
+                .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?;
+            set.profiles.push(profile);
+        }
+    }
+    Ok(Some((set, dt)))
+}
+
+fn build_tree(
+    repo: &Repository,
+    profiles: &ProfileSet,
+    history: &[HistoryEvent],
+) -> Result<git2::Oid, ProviderError> {
+    use std::collections::BTreeMap;
+    let mut by_kind: BTreeMap<&'static str, Vec<&Profile>> = BTreeMap::new();
+    for p in &profiles.profiles {
+        by_kind.entry(p.kind.dir()).or_default().push(p);
+    }
+    let mut root_tb = repo.treebuilder(None).map_err(map_git)?;
+    for (dir, profs) in by_kind {
+        let mut sub_tb = repo.treebuilder(None).map_err(map_git)?;
+        for p in profs {
+            let bytes = serde_json::to_vec_pretty(&p.body)
+                .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?;
+            let oid = repo.blob(&bytes).map_err(map_git)?;
+            sub_tb
+                .insert(format!("{}.json", p.id), oid, 0o100644)
+                .map_err(map_git)?;
+        }
+        let sub_oid = sub_tb.write().map_err(map_git)?;
+        root_tb.insert(dir, sub_oid, 0o040000).map_err(map_git)?;
+    }
+
+    // Preserve / write `.orcasync/history.json`. Force-push semantics mean
+    // anything not in this tree gets dropped, so we always re-emit the
+    // history file when there's anything to keep.
+    if !history.is_empty() {
+        let bytes = serde_json::to_vec_pretty(history)
+            .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?;
+        let blob_oid = repo.blob(&bytes).map_err(map_git)?;
+        let (dir, file) = HISTORY_PATH
+            .split_once('/')
+            .unwrap_or((".orcasync", "history.json"));
+        let mut sub_tb = repo.treebuilder(None).map_err(map_git)?;
+        sub_tb.insert(file, blob_oid, 0o100644).map_err(map_git)?;
+        let sub_oid = sub_tb.write().map_err(map_git)?;
+        root_tb.insert(dir, sub_oid, 0o040000).map_err(map_git)?;
+    }
+
+    root_tb.write().map_err(map_git)
+}
+
+fn read_history_from_tree(
+    repo: &Repository,
+    branch: &str,
+) -> Result<Vec<HistoryEvent>, ProviderError> {
+    let refname = format!("refs/remotes/origin/{branch}");
+    let reference = match repo.find_reference(&refname) {
+        Ok(r) => r,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let commit = reference.peel_to_commit().map_err(map_git)?;
+    let tree = commit.tree().map_err(map_git)?;
+    let entry = match tree.get_path(Path::new(HISTORY_PATH)) {
+        Ok(e) => e,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let obj = entry.to_object(repo).map_err(map_git)?;
+    let blob = match obj.as_blob() {
+        Some(b) => b.clone(),
+        None => return Ok(Vec::new()),
+    };
+    serde_json::from_slice(blob.content())
+        .map_err(|e| ProviderError::Other(anyhow::anyhow!("parse history.json: {e}")))
+}
+
+fn commit_and_push(
+    repo: &Repository,
+    branch: &str,
+    tree_oid: git2::Oid,
+    token: &str,
+    msg: &str,
+) -> Result<(), ProviderError> {
+    let tree = repo.find_tree(tree_oid).map_err(map_git)?;
+    let sig = git2::Signature::now("OrcaSync", "noreply@orcasync.app").map_err(map_git)?;
+
+    let parent_commit = repo
+        .find_reference(&format!("refs/remotes/origin/{branch}"))
+        .ok()
+        .and_then(|r| r.peel_to_commit().ok());
+    let parents: Vec<&git2::Commit> = parent_commit.iter().collect();
+
+    let local_ref = format!("refs/heads/{branch}");
+    repo.commit(Some(&local_ref), &sig, &sig, msg, &tree, &parents)
+        .map_err(map_git)?;
+
+    let mut remote = repo.find_remote("origin").map_err(map_git)?;
+    let mut push_opts = git2::PushOptions::new();
+    push_opts.remote_callbacks(auth_callbacks(token.to_string()));
+    // Force push — Upload always overwrites the remote, by design.
+    let refspec = format!("+{local_ref}:{local_ref}");
+    remote
+        .push(&[&refspec], Some(&mut push_opts))
+        .map_err(map_git)?;
+    Ok(())
 }
 
 #[async_trait]
@@ -25,22 +261,189 @@ impl SyncProvider for GitHubProvider {
         "github"
     }
 
-    async fn list(&self) -> Result<Manifest, ProviderError> {
-        Err(ProviderError::Other(anyhow::anyhow!(
-            "github.list: not yet implemented"
-        )))
+    async fn status(&self) -> Result<SyncStatus, ProviderError> {
+        // --- Local side: scan the OrcaSlicer profile dir.
+        let local_root = orcasync_fs::default_orca_user_dir()
+            .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?;
+        let local_root_for_scan = local_root.clone();
+        let local_set = tokio::task::spawn_blocking(move || {
+            orcasync_fs::scan_profiles(&local_root_for_scan)
+        })
+        .await
+        .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?
+        .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?;
+        let local_manifest = local_set.manifest();
+        let local_manifest_opt = (!local_manifest.entries.is_empty()).then_some(local_manifest);
+        let local_root_for_mtime = local_root.clone();
+        let local_mtime = tokio::task::spawn_blocking(move || {
+            orcasync_fs::dir_last_modified(&local_root_for_mtime)
+        })
+        .await
+        .ok()
+        .flatten();
+
+        // --- Remote side: open/init the managed clone, fetch, walk tree.
+        let repo_dir = self.repo_dir.clone();
+        let remote_url = self.remote_url();
+        let branch = self.branch.clone();
+        let token = self.token.clone();
+        let remote_status: Result<Option<(ProfileSet, chrono::DateTime<chrono::Utc>)>, ProviderError> =
+            tokio::task::spawn_blocking(move || -> Result<_, ProviderError> {
+                let repo = open_or_init(&repo_dir, &remote_url).map_err(map_git)?;
+                let _ = fetch_remote(&repo, &branch, &token).map_err(map_git)?;
+                read_remote_profiles(&repo, &branch)
+            })
+            .await
+            .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?;
+        let (remote_manifest_opt, remote_mtime) = match remote_status? {
+            Some((set, dt)) => {
+                let m = set.manifest();
+                ((!m.entries.is_empty()).then_some(m), Some(dt))
+            }
+            None => (None, None),
+        };
+
+        Ok(SyncStatus {
+            local: SideStatus {
+                last_modified: local_mtime,
+                manifest: local_manifest_opt,
+            },
+            remote: SideStatus {
+                last_modified: remote_mtime,
+                manifest: remote_manifest_opt,
+            },
+        })
     }
 
-    async fn pull(&self) -> Result<ProfileSet, ProviderError> {
-        Err(ProviderError::Other(anyhow::anyhow!(
-            "github.pull: not yet implemented"
-        )))
+    async fn upload(
+        &self,
+        profiles: &ProfileSet,
+        history_append: &[HistoryEvent],
+        ctx: &SyncCtx,
+    ) -> Result<SyncReport, ProviderError> {
+        ctx.emit(ProgressEvent::Auth);
+        if self.token.is_empty() {
+            return Err(ProviderError::Auth("missing github token".into()));
+        }
+        ctx.emit(ProgressEvent::Snapshot);
+
+        let total = profiles.profiles.len() as u32;
+        ctx.emit(ProgressEvent::Pack { total });
+
+        // We tick a Transfer event per profile staged; libgit2's network
+        // progress comes through the push later in one `Transfer` summary.
+        for (i, p) in profiles.profiles.iter().enumerate() {
+            if ctx.is_cancelled() {
+                return Err(ProviderError::Other(anyhow::anyhow!("cancelled")));
+            }
+            ctx.emit(ProgressEvent::Transfer {
+                done: (i + 1) as u32,
+                total,
+                file: p.relative_path(),
+            });
+        }
+
+        let repo_dir = self.repo_dir.clone();
+        let remote_url = self.remote_url();
+        let branch = self.branch.clone();
+        let token = self.token.clone();
+        let count = profiles.profiles.len();
+        let profiles_owned = profiles.clone();
+        let history_owned: Vec<HistoryEvent> = history_append.to_vec();
+        let cancel = ctx.cancel_flag();
+
+        tokio::task::spawn_blocking(move || -> Result<(), ProviderError> {
+            let repo = open_or_init(&repo_dir, &remote_url).map_err(map_git)?;
+            // Fetch first so our commit's parent points at the current remote
+            // head (force-push still overwrites — this just keeps history
+            // linear when nothing else has happened on the remote).
+            let _ = fetch_remote(&repo, &branch, &token).map_err(map_git)?;
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ProviderError::Other(anyhow::anyhow!("cancelled")));
+            }
+            let existing_history = read_history_from_tree(&repo, &branch).unwrap_or_default();
+            let merged = merge_history(existing_history, &history_owned);
+            let tree_oid = build_tree(&repo, &profiles_owned, &merged)?;
+            commit_and_push(
+                &repo,
+                &branch,
+                tree_oid,
+                &token,
+                &format!("OrcaSync upload — {count} files"),
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))??;
+
+        ctx.emit(ProgressEvent::Verify);
+        ctx.emit(ProgressEvent::Done);
+        Ok(SyncReport { count })
     }
 
-    async fn push(&self, _profiles: &ProfileSet) -> Result<SyncReport, ProviderError> {
-        Err(ProviderError::Other(anyhow::anyhow!(
-            "github.push: not yet implemented"
-        )))
+    async fn read_history(&self) -> Result<Vec<HistoryEvent>, ProviderError> {
+        if self.token.is_empty() {
+            return Ok(Vec::new());
+        }
+        let repo_dir = self.repo_dir.clone();
+        let remote_url = self.remote_url();
+        let branch = self.branch.clone();
+        let token = self.token.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<HistoryEvent>, ProviderError> {
+            let repo = open_or_init(&repo_dir, &remote_url).map_err(map_git)?;
+            let _ = fetch_remote(&repo, &branch, &token).map_err(map_git)?;
+            read_history_from_tree(&repo, &branch)
+        })
+        .await
+        .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?
+    }
+
+    async fn download(&self, ctx: &SyncCtx) -> Result<ProfileSet, ProviderError> {
+        ctx.emit(ProgressEvent::Auth);
+        if self.token.is_empty() {
+            return Err(ProviderError::Auth("missing github token".into()));
+        }
+        ctx.emit(ProgressEvent::Snapshot);
+        ctx.emit(ProgressEvent::Pack { total: 0 });
+
+        let repo_dir = self.repo_dir.clone();
+        let remote_url = self.remote_url();
+        let branch = self.branch.clone();
+        let token = self.token.clone();
+        let cancel = ctx.cancel_flag();
+
+        let set = tokio::task::spawn_blocking(move || -> Result<ProfileSet, ProviderError> {
+            let repo = open_or_init(&repo_dir, &remote_url).map_err(map_git)?;
+            let _ = fetch_remote(&repo, &branch, &token).map_err(map_git)?;
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ProviderError::Other(anyhow::anyhow!("cancelled")));
+            }
+            match read_remote_profiles(&repo, &branch)? {
+                Some((set, _)) => Ok(set),
+                None => Err(ProviderError::Other(anyhow::anyhow!(
+                    "remote is empty — nothing to download"
+                ))),
+            }
+        })
+        .await
+        .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))??;
+
+        // Stream a Transfer event per file as we report what's coming back.
+        let total = set.profiles.len() as u32;
+        for (i, p) in set.profiles.iter().enumerate() {
+            if ctx.is_cancelled() {
+                return Err(ProviderError::Other(anyhow::anyhow!("cancelled")));
+            }
+            ctx.emit(ProgressEvent::Transfer {
+                done: (i + 1) as u32,
+                total,
+                file: p.relative_path(),
+            });
+        }
+
+        ctx.emit(ProgressEvent::Verify);
+        ctx.emit(ProgressEvent::Done);
+        Ok(set)
     }
 }
 

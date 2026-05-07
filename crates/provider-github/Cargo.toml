@@ -16,7 +16,15 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 reqwest.workspace = true
-# git backend chosen at impl time: gix or git2.
+chrono.workspace = true
+orcasync-fs.workspace = true
+tokio = { workspace = true, features = ["fs", "rt-multi-thread"] }
+git2 = { version = "0.19", default-features = false, features = [
+    "https",
+    "vendored-libgit2",
+    "vendored-openssl",
+] }
+directories.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

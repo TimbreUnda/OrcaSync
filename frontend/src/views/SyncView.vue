@@ -1,59 +1,113 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { getOnboardingDraft, scanLocalManifest, type Manifest, type OnboardingDraft } from '../ipc'
+import {
+  getOnboardingDraft,
+  getSyncStatus,
+  hostLabel,
+  listHistory,
+  type HistoryEvent,
+  type OnboardingDraft,
+  type SyncStatus,
+} from '../ipc'
 import AppShell from '../components/AppShell.vue'
 import AppSidebar from '../components/AppSidebar.vue'
+import { formatRelative, formatStamp } from '../lib/format'
 
 type SyncState = 'synced' | 'local-newer' | 'remote-newer' | 'first-time'
 
 const router = useRouter()
 const draft = ref<OnboardingDraft | null>(null)
-const manifest = ref<Manifest | null>(null)
-const state = ref<SyncState>('local-newer')
+const status = ref<SyncStatus | null>(null)
+const host = ref<string>('this device')
+const history = ref<HistoryEvent[]>([])
+const checking = ref(false)
+const errorMessage = ref('')
 
-onMounted(async () => {
+const state = computed<SyncState>(() => {
+  const s = status.value
+  if (!s) return 'first-time'
+  const lm = s.local.last_modified ? Date.parse(s.local.last_modified) : null
+  const rm = s.remote.last_modified ? Date.parse(s.remote.last_modified) : null
+  if (lm === null && rm === null) return 'first-time'
+  if (lm === null) return 'remote-newer'
+  if (rm === null) return 'local-newer'
+  // Manifests match → in sync regardless of mtimes (handles "downloaded just
+  // now, but git's commit time is from yesterday").
+  if (manifestsMatch(s)) return 'synced'
+  if (Math.abs(lm - rm) < 1500) return 'synced'
+  return lm > rm ? 'local-newer' : 'remote-newer'
+})
+
+function manifestsMatch(s: SyncStatus): boolean {
+  const l = s.local.manifest?.entries ?? []
+  const r = s.remote.manifest?.entries ?? []
+  // Empty + empty isn't "in sync" — it's "we found nothing on either side",
+  // which usually means a misconfigured profile path. Defer to mtime logic.
+  if (l.length === 0 && r.length === 0) return false
+  if (l.length !== r.length) return false
+  const key = (e: { kind: string; id: string }) => `${e.kind}/${e.id}`
+  const lm = new Map(l.map((e) => [key(e), e.content_hash]))
+  for (const e of r) {
+    if (lm.get(key(e)) !== e.content_hash) return false
+  }
+  return true
+}
+
+async function load() {
+  checking.value = true
+  errorMessage.value = ''
   try {
-    const [d, m] = await Promise.all([
+    const [d, s, h, hist] = await Promise.all([
       getOnboardingDraft(),
-      scanLocalManifest().catch(() => null),
+      getSyncStatus().catch((e: unknown) => {
+        errorMessage.value = e instanceof Error ? e.message : String(e)
+        return null
+      }),
+      hostLabel().catch(() => 'this device'),
+      listHistory().catch(() => [] as HistoryEvent[]),
     ])
     draft.value = d
-    manifest.value = m
-  } catch {
-    /* not in tauri */
+    status.value = s
+    host.value = h
+    history.value = hist
+  } catch (e: unknown) {
+    errorMessage.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    checking.value = false
   }
-})
+}
+
+onMounted(load)
 
 const repoLabel = computed(() => {
   const c = draft.value?.config
   if (c && c.kind === 'github') return c.repo.split('/')[1] || c.repo
-  return 'orcaslicer-cfg'
+  return 'remote'
+})
+
+// Most-recent successful sync from this host — preferred anchor for
+// "last updated" since profile-dir mtime changes on any local edit.
+const lastLocalSync = computed(() => {
+  const ev = history.value.find((e) => e.success && e.host === host.value)
+  return ev?.at ?? null
 })
 
 const local = computed(() => {
-  switch (state.value) {
-    case 'first-time':
-      return { label: 'This Mac', when: '—', sub: 'Never uploaded' }
-    case 'local-newer':
-      return { label: 'This Mac', when: 'Today, 14:02', sub: '12 minutes ago' }
-    case 'remote-newer':
-      return { label: 'This Mac', when: 'Yesterday, 18:14', sub: '2 days ago' }
-    default:
-      return { label: 'This Mac', when: 'Yesterday, 18:14', sub: 'in sync' }
+  const anchor = lastLocalSync.value ?? status.value?.local.last_modified ?? null
+  return {
+    label: host.value,
+    when: formatStamp(anchor),
+    sub: anchor ? formatRelative(anchor) : 'Never synced',
   }
 })
 
 const remote = computed(() => {
-  switch (state.value) {
-    case 'first-time':
-      return { label: repoLabel.value, when: '—', sub: 'Empty backup' }
-    case 'remote-newer':
-      return { label: repoLabel.value, when: 'Today, 13:48', sub: '26 minutes ago · workshop-pi' }
-    case 'local-newer':
-      return { label: repoLabel.value, when: 'Yesterday, 18:14', sub: 'yesterday' }
-    default:
-      return { label: repoLabel.value, when: 'Yesterday, 18:14', sub: 'in sync' }
+  const rm = status.value?.remote.last_modified ?? null
+  return {
+    label: repoLabel.value,
+    when: formatStamp(rm),
+    sub: rm ? formatRelative(rm) : 'Empty backup',
   }
 })
 
@@ -125,7 +179,7 @@ const isSynced = computed(() => state.value === 'synced')
 const isFirst = computed(() => state.value === 'first-time')
 const counts = computed(() => {
   const m = { printer: 0, filament: 0, process: 0 }
-  for (const e of manifest.value?.entries ?? []) m[e.kind]++
+  for (const e of status.value?.local.manifest?.entries ?? []) m[e.kind]++
   return m
 })
 
@@ -160,26 +214,17 @@ function onDownload() {
       <span class="os-toolbar-sub">·</span>
       <span class="os-toolbar-sub">{{ repoLabel }}</span>
       <div style="flex: 1" />
-      <div class="state-switch">
-        <span class="os-faint" style="font-size: 11px">State:</span>
-        <button
-          v-for="s in (['synced', 'local-newer', 'remote-newer', 'first-time'] as SyncState[])"
-          :key="s"
-          class="os-btn os-btn-ghost"
-          :class="{ 'state-active': state === s }"
-          style="height: 22px; font-size: 11px; padding: 0 8px"
-          type="button"
-          @click="state = s"
-        >
-          {{ s }}
-        </button>
-      </div>
-      <button class="os-btn" type="button">
+      <button class="os-btn" type="button" :disabled="checking" @click="load">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 12a9 9 0 1 1-3-6.7M21 4v5h-5" />
         </svg>
-        Check now
+        {{ checking ? 'Checking…' : 'Check now' }}
       </button>
+    </div>
+
+    <div v-if="errorMessage" class="os-card os-card-tight error-banner">
+      <span class="os-dot os-dot-err" />
+      <span>{{ errorMessage }}</span>
     </div>
 
     <div class="os-content">
@@ -263,7 +308,7 @@ function onDownload() {
             </div>
             <span v-if="action.primary === 'upload'" class="action-badge">RECOMMENDED</span>
           </div>
-          <div class="action-sub">Replace the remote backup with this Mac's profiles.</div>
+          <div class="action-sub">Replace the remote backup with this device's profiles.</div>
         </button>
 
         <button
@@ -285,7 +330,7 @@ function onDownload() {
             </div>
             <span v-if="action.primary === 'download'" class="action-badge">RECOMMENDED</span>
           </div>
-          <div class="action-sub">Replace this Mac's profiles with the remote backup.</div>
+          <div class="action-sub">Replace this device's profiles with the remote backup.</div>
         </button>
       </div>
 
@@ -304,15 +349,14 @@ function onDownload() {
 .os-content {
   padding: 22px;
 }
-.state-switch {
+.error-banner {
   display: flex;
   align-items: center;
-  gap: 4px;
-  margin-right: 10px;
-}
-.state-switch .state-active {
-  background: var(--accent-soft);
-  color: var(--accent);
+  gap: 10px;
+  margin: 0 22px;
+  background: var(--err-soft);
+  border-color: transparent;
+  font-size: 12.5px;
 }
 .hero {
   display: flex;

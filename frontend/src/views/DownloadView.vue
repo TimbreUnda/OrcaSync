@@ -1,23 +1,37 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { defaultProfileDir, getOnboardingDraft, type OnboardingDraft } from '../ipc'
+import {
+  defaultProfileDir,
+  getOnboardingDraft,
+  getSyncStatus,
+  hostLabel,
+  startDownload,
+  type OnboardingDraft,
+  type SyncStatus,
+} from '../ipc'
 import AppShell from '../components/AppShell.vue'
 import AppSidebar from '../components/AppSidebar.vue'
 
 const router = useRouter()
 const draft = ref<OnboardingDraft | null>(null)
 const profileDir = ref<string>('—')
+const host = ref<string>('this device')
 const saveSnapshot = ref(true)
+const status = ref<SyncStatus | null>(null)
 
 onMounted(async () => {
   try {
-    const [d, p] = await Promise.all([
+    const [d, p, s, h] = await Promise.all([
       getOnboardingDraft(),
       defaultProfileDir().catch(() => '—'),
+      getSyncStatus().catch(() => null),
+      hostLabel().catch(() => 'this device'),
     ])
     draft.value = d
     profileDir.value = p
+    status.value = s
+    host.value = h
   } catch {
     /* not in tauri */
   }
@@ -30,11 +44,16 @@ const repo = computed(() => {
 })
 const repoShort = computed(() => repo.value.split('/').pop() ?? repo.value)
 
-const remoteCounts = { printer: 15, filament: 40, process: 24 }
-const remoteTotal = 148
+const remoteCounts = computed(() => {
+  const m = { printer: 0, filament: 0, process: 0 }
+  for (const e of status.value?.remote.manifest?.entries ?? []) m[e.kind]++
+  return m
+})
+const remoteTotal = computed(() => status.value?.remote.manifest?.entries.length ?? 0)
 
 function onConfirm() {
   router.push('/sync/progress?dir=download')
+  void startDownload()
 }
 </script>
 
@@ -74,7 +93,7 @@ function onConfirm() {
         <div class="endpoint" style="text-align: right">
           <div style="font-size: 12px">
             <div class="os-h3">To</div>
-            <div style="font-weight: 600">This Mac</div>
+            <div style="font-weight: 600">{{ host }}</div>
           </div>
           <span class="endpoint-icon" style="background: var(--accent-soft); color: var(--accent)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">

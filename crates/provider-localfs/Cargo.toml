@@ -9,6 +9,7 @@ description = "Local filesystem / SMB share sync backend for OrcaSync."
 [dependencies]
 orcasync-core.workspace = true
 orcasync-providers.workspace = true
+orcasync-fs.workspace = true
 async-trait.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true

@@ -1,8 +1,10 @@
 //! Google Drive provider — OAuth + Drive REST API.
 
 use async_trait::async_trait;
-use orcasync_core::{Manifest, ProfileSet};
-use orcasync_providers::{ProviderError, SyncProvider, SyncReport};
+use orcasync_core::ProfileSet;
+use orcasync_providers::{
+    HistoryEvent, ProviderError, SyncCtx, SyncProvider, SyncReport, SyncStatus,
+};
 use serde::{Deserialize, Serialize};
 
 pub struct GoogleDriveProvider {
@@ -23,21 +25,26 @@ impl SyncProvider for GoogleDriveProvider {
         "gdrive"
     }
 
-    async fn list(&self) -> Result<Manifest, ProviderError> {
+    async fn status(&self) -> Result<SyncStatus, ProviderError> {
         Err(ProviderError::Other(anyhow::anyhow!(
-            "gdrive.list: not yet implemented"
+            "gdrive.status: not yet implemented"
         )))
     }
 
-    async fn pull(&self) -> Result<ProfileSet, ProviderError> {
+    async fn upload(
+        &self,
+        _profiles: &ProfileSet,
+        _history_append: &[HistoryEvent],
+        _ctx: &SyncCtx,
+    ) -> Result<SyncReport, ProviderError> {
         Err(ProviderError::Other(anyhow::anyhow!(
-            "gdrive.pull: not yet implemented"
+            "gdrive.upload: not yet implemented"
         )))
     }
 
-    async fn push(&self, _profiles: &ProfileSet) -> Result<SyncReport, ProviderError> {
+    async fn download(&self, _ctx: &SyncCtx) -> Result<ProfileSet, ProviderError> {
         Err(ProviderError::Other(anyhow::anyhow!(
-            "gdrive.push: not yet implemented"
+            "gdrive.download: not yet implemented"
         )))
     }
 }

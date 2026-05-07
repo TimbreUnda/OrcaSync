@@ -1,23 +1,33 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { getOnboardingDraft, scanLocalManifest, type Manifest, type OnboardingDraft } from '../ipc'
+import {
+  getOnboardingDraft,
+  hostLabel,
+  scanLocalManifest,
+  startUpload,
+  type Manifest,
+  type OnboardingDraft,
+} from '../ipc'
 import AppShell from '../components/AppShell.vue'
 import AppSidebar from '../components/AppSidebar.vue'
 
 const router = useRouter()
 const draft = ref<OnboardingDraft | null>(null)
 const manifest = ref<Manifest | null>(null)
+const host = ref<string>('this device')
 const saveSnapshot = ref(true)
 
 onMounted(async () => {
   try {
-    const [d, m] = await Promise.all([
+    const [d, m, h] = await Promise.all([
       getOnboardingDraft(),
       scanLocalManifest().catch(() => null),
+      hostLabel().catch(() => 'this device'),
     ])
     draft.value = d
     manifest.value = m
+    host.value = h
   } catch {
     /* not in tauri */
   }
@@ -38,7 +48,11 @@ const counts = computed(() => {
 const total = computed(() => manifest.value?.entries.length ?? 0)
 
 function onConfirm() {
+  // Navigate first so the Progress screen is mounted in time to receive the
+  // first events from the backend. The IPC call resolves only when the
+  // upload finishes; failures arrive as a `failed` ProgressEvent.
   router.push('/sync/progress?dir=upload')
+  void startUpload()
 }
 </script>
 
@@ -66,7 +80,7 @@ function onConfirm() {
           </span>
           <div style="font-size: 12px">
             <div class="os-h3">From</div>
-            <div style="font-weight: 600">This Mac</div>
+            <div style="font-weight: 600">{{ host }}</div>
           </div>
         </div>
         <span class="arrow">

@@ -1,13 +1,16 @@
 use std::path::{Path, PathBuf};
 
 use orcasync_core::{Manifest, ManifestDiff, ProfileSet};
-use orcasync_providers::{OnboardingDraft, ProviderConfig, ProviderKind, SyncProvider};
+use orcasync_providers::{HistoryEvent, OnboardingDraft, ProviderConfig, ProviderKind, SyncStatus};
 use provider_localfs::LocalFsProvider;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Runtime, State};
 
 use crate::error::AppError;
+use crate::history;
 use crate::onboarding;
+use crate::settings::{self, AppSettings};
+use crate::sync::Sync;
 
 #[tauri::command]
 pub fn greet(name: &str) -> String {
@@ -15,15 +18,15 @@ pub fn greet(name: &str) -> String {
 }
 
 #[tauri::command]
-pub fn default_profile_dir() -> Result<String, AppError> {
-    let p = orcasync_fs::default_orca_user_dir().map_err(map_err)?;
+pub fn default_profile_dir<R: Runtime>(app: AppHandle<R>) -> Result<String, AppError> {
+    let p = settings::effective_profile_dir(&app)?;
     Ok(p.to_string_lossy().into_owned())
 }
 
 /// Scan the local OrcaSlicer user dir and return its manifest (no bodies).
 #[tauri::command]
-pub fn scan_local_manifest() -> Result<Manifest, AppError> {
-    let root = orcasync_fs::default_orca_user_dir().map_err(map_err)?;
+pub fn scan_local_manifest<R: Runtime>(app: AppHandle<R>) -> Result<Manifest, AppError> {
+    let root = settings::effective_profile_dir(&app)?;
     let set = orcasync_fs::scan_profiles(&root).map_err(map_err)?;
     Ok(set.manifest())
 }
@@ -31,8 +34,11 @@ pub fn scan_local_manifest() -> Result<Manifest, AppError> {
 /// Diff the local OrcaSlicer profiles against a localfs/SMB share root,
 /// without writing anything. Useful for "preview" UI before push/pull.
 #[tauri::command]
-pub async fn local_sync_diff(remote_root: String) -> Result<ManifestDiff, AppError> {
-    let local_root = orcasync_fs::default_orca_user_dir().map_err(map_err)?;
+pub async fn local_sync_diff<R: Runtime>(
+    app: AppHandle<R>,
+    remote_root: String,
+) -> Result<ManifestDiff, AppError> {
+    let local_root = settings::effective_profile_dir(&app)?;
     let local_set: ProfileSet =
         tokio::task::spawn_blocking(move || orcasync_fs::scan_profiles(&local_root))
             .await
@@ -40,7 +46,7 @@ pub async fn local_sync_diff(remote_root: String) -> Result<ManifestDiff, AppErr
             .map_err(map_err)?;
 
     let remote = LocalFsProvider::new(PathBuf::from(remote_root));
-    let remote_manifest = remote.list().await.map_err(map_err)?;
+    let remote_manifest = remote.read_remote_manifest().await.map_err(map_err)?;
 
     Ok(local_set.manifest().diff(&remote_manifest))
 }
@@ -281,4 +287,70 @@ pub async fn github_list_repos<R: Runtime>(
 
 fn map_err<E: std::fmt::Display>(e: E) -> AppError {
     AppError::Message(e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Sync — status + transfer commands. Progress streams via the
+// `sync:progress` Tauri event (see `crate::sync`).
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_sync_status<R: Runtime>(app: AppHandle<R>) -> Result<SyncStatus, AppError> {
+    crate::sync::get_status(&app).await
+}
+
+#[tauri::command]
+pub async fn start_upload<R: Runtime>(
+    app: AppHandle<R>,
+    sync: State<'_, Sync>,
+) -> Result<(), AppError> {
+    crate::sync::run_upload(app, sync.inner()).await
+}
+
+#[tauri::command]
+pub async fn start_download<R: Runtime>(
+    app: AppHandle<R>,
+    sync: State<'_, Sync>,
+) -> Result<(), AppError> {
+    crate::sync::run_download(app, sync.inner()).await
+}
+
+#[tauri::command]
+pub async fn cancel_sync(sync: State<'_, Sync>) -> Result<(), AppError> {
+    sync.cancel().await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Host label, history, app settings
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn host_label() -> String {
+    history::current_host()
+}
+
+#[tauri::command]
+pub async fn list_history<R: Runtime>(app: AppHandle<R>) -> Result<Vec<HistoryEvent>, AppError> {
+    crate::sync::list_history(&app).await
+}
+
+#[tauri::command]
+pub fn get_app_settings<R: Runtime>(app: AppHandle<R>) -> Result<AppSettings, AppError> {
+    settings::load(&app)
+}
+
+#[tauri::command]
+pub fn set_profile_dir<R: Runtime>(
+    app: AppHandle<R>,
+    path: String,
+) -> Result<AppSettings, AppError> {
+    let p = PathBuf::from(&path);
+    if !p.is_dir() {
+        return Err(AppError::Message(format!("path is not a directory: {path}")));
+    }
+    let mut s = settings::load(&app)?;
+    s.profile_dir_override = Some(p);
+    settings::save(&app, &s)?;
+    Ok(s)
 }

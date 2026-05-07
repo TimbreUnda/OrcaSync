@@ -14,11 +14,21 @@ pub enum ProfileKind {
 }
 
 impl ProfileKind {
-    /// Subdirectory name used by both OrcaSlicer's user dir and OrcaSync's
-    /// remote layouts. Stable on-disk identifier.
+    /// Subdirectory name used by OrcaSync's *remote* / backup layout. Stable
+    /// on-disk identifier we control.
     pub fn dir(self) -> &'static str {
         match self {
             ProfileKind::Printer => "printer",
+            ProfileKind::Filament => "filament",
+            ProfileKind::Process => "process",
+        }
+    }
+
+    /// Subdirectory name OrcaSlicer itself uses inside `<user>/<profile>/`.
+    /// Note printers live under `machine/`, not `printer/`.
+    pub fn orca_dir(self) -> &'static str {
+        match self {
+            ProfileKind::Printer => "machine",
             ProfileKind::Filament => "filament",
             ProfileKind::Process => "process",
         }

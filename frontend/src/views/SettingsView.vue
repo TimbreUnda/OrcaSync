@@ -4,16 +4,28 @@ import { useRouter } from 'vue-router'
 import {
   clearOnboardingDraft,
   defaultProfileDir,
+  getAppSettings,
   getOnboardingDraft,
+  hostLabel,
+  listHistory,
   setOnboardingEncrypt,
+  setProfileDir,
+  type AppSettings,
+  type HistoryEvent,
   type OnboardingDraft,
 } from '../ipc'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import AppShell from '../components/AppShell.vue'
 import AppSidebar from '../components/AppSidebar.vue'
+import { formatRelative } from '../lib/format'
 
 const router = useRouter()
 const draft = ref<OnboardingDraft | null>(null)
 const profileDir = ref<string>('—')
+const settings = ref<AppSettings | null>(null)
+const host = ref<string>('this device')
+const history = ref<HistoryEvent[]>([])
+const folderError = ref<string>('')
 
 const repo = computed(() => {
   const c = draft.value?.config
@@ -26,23 +38,64 @@ const owner = computed(() => {
   return ''
 })
 
+const lastSync = computed(() => {
+  const ev = history.value.find((e) => e.success)
+  return ev?.at ?? null
+})
+
+const profileDirSub = computed(() =>
+  settings.value?.profile_dir_override ? 'Custom path' : 'Auto-detected',
+)
+
+const storageSub = computed(() => {
+  if (!owner.value) return 'Not connected'
+  const last = lastSync.value ? formatRelative(lastSync.value) : '—'
+  return `Connected as ${owner.value} · last sync ${last}`
+})
+
 const checkInterval = ref<'0' | '5' | '30' | '60' | 'launch'>('30')
 const notifyOnRemote = ref(true)
 const snapshotBefore = ref(true)
 const encrypt = computed(() => draft.value?.encrypt ?? false)
 
+async function refresh() {
+  const [d, p, s, h, hist] = await Promise.all([
+    getOnboardingDraft(),
+    defaultProfileDir().catch(() => '—'),
+    getAppSettings().catch(() => ({ profile_dir_override: null }) as AppSettings),
+    hostLabel().catch(() => 'this device'),
+    listHistory().catch(() => [] as HistoryEvent[]),
+  ])
+  draft.value = d
+  profileDir.value = p
+  settings.value = s
+  host.value = h
+  history.value = hist
+}
+
 onMounted(async () => {
   try {
-    const [d, p] = await Promise.all([
-      getOnboardingDraft(),
-      defaultProfileDir().catch(() => '—'),
-    ])
-    draft.value = d
-    profileDir.value = p
+    await refresh()
   } catch {
     /* not in tauri */
   }
 })
+
+async function onChangeFolder() {
+  folderError.value = ''
+  try {
+    const picked = await openDialog({
+      directory: true,
+      multiple: false,
+      defaultPath: profileDir.value !== '—' ? profileDir.value : undefined,
+    })
+    if (!picked || typeof picked !== 'string') return
+    await setProfileDir(picked)
+    await refresh()
+  } catch (e: unknown) {
+    folderError.value = e instanceof Error ? e.message : String(e)
+  }
+}
 
 async function toggleEncrypt() {
   if (!draft.value) return
@@ -76,9 +129,7 @@ async function disconnect() {
           </div>
           <div style="flex: 1; min-width: 0">
             <div class="os-mono storage-name">{{ repo }}</div>
-            <div class="os-faint storage-sub">
-              {{ owner ? `Connected as ${owner} · last sync —` : 'Not connected' }}
-            </div>
+            <div class="os-faint storage-sub">{{ storageSub }}</div>
           </div>
           <button class="os-btn" type="button" @click="router.push('/onboarding/discover')">Change…</button>
           <button class="os-btn os-btn-danger" type="button" @click="disconnect">Disconnect</button>
@@ -174,9 +225,10 @@ async function disconnect() {
           </span>
           <div style="flex: 1; min-width: 0">
             <div class="os-mono local-path">{{ profileDir }}</div>
-            <div class="os-faint storage-sub">Auto-detected</div>
+            <div class="os-faint storage-sub">{{ profileDirSub }}</div>
+            <div v-if="folderError" class="folder-error">{{ folderError }}</div>
           </div>
-          <button class="os-btn" type="button">Change folder…</button>
+          <button class="os-btn" type="button" @click="onChangeFolder">Change folder…</button>
         </div>
       </div>
     </div>
@@ -212,6 +264,11 @@ async function disconnect() {
 }
 .local-path {
   font-size: 12.5px;
+}
+.folder-error {
+  font-size: 11.5px;
+  color: var(--err);
+  margin-top: 4px;
 }
 .row {
   display: flex;

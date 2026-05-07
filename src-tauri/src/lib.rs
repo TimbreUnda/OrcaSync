@@ -1,6 +1,9 @@
 mod commands;
 mod error;
+mod history;
 mod onboarding;
+mod settings;
+mod sync;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -10,6 +13,7 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_opener::init())
+        .manage(sync::Sync::default())
         .invoke_handler(tauri::generate_handler![
             commands::greet,
             commands::default_profile_dir,
@@ -29,6 +33,14 @@ pub fn run() {
             commands::github_token_present,
             commands::github_fetch_user,
             commands::github_list_repos,
+            commands::get_sync_status,
+            commands::start_upload,
+            commands::start_download,
+            commands::cancel_sync,
+            commands::host_label,
+            commands::list_history,
+            commands::get_app_settings,
+            commands::set_profile_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OrcaSync");

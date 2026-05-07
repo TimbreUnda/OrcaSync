@@ -135,3 +135,62 @@ export interface GitHubRepo {
 
 export const githubFetchUser = () => invoke<GitHubUser>('github_fetch_user')
 export const githubListRepos = () => invoke<GitHubRepo[]>('github_list_repos')
+
+// ---------------------------------------------------------------------------
+// Sync — status + transfer
+// ---------------------------------------------------------------------------
+
+export interface SideStatus {
+  last_modified: string | null
+  manifest: Manifest | null
+}
+
+export interface SyncStatus {
+  local: SideStatus
+  remote: SideStatus
+}
+
+export type ProgressEvent =
+  | { step: 'auth' }
+  | { step: 'snapshot' }
+  | { step: 'pack'; total: number }
+  | { step: 'transfer'; done: number; total: number; file: string }
+  | { step: 'verify' }
+  | { step: 'done' }
+  | { step: 'failed'; message: string }
+
+export const PROGRESS_EVENT = 'sync:progress'
+
+export const getSyncStatus = () => invoke<SyncStatus>('get_sync_status')
+export const startUpload = () => invoke<void>('start_upload')
+export const startDownload = () => invoke<void>('start_download')
+export const cancelSync = () => invoke<void>('cancel_sync')
+
+// ---------------------------------------------------------------------------
+// Host, history, app settings
+// ---------------------------------------------------------------------------
+
+export const hostLabel = () => invoke<string>('host_label')
+
+export type HistoryDirection = 'upload' | 'init'
+
+export interface HistoryEvent {
+  id: string
+  dir: HistoryDirection
+  at: string
+  host: string
+  files: number
+  provider: ProviderKind
+  success: boolean
+  message: string | null
+}
+
+export const listHistory = () => invoke<HistoryEvent[]>('list_history')
+
+export interface AppSettings {
+  profile_dir_override: string | null
+}
+
+export const getAppSettings = () => invoke<AppSettings>('get_app_settings')
+export const setProfileDir = (path: string) =>
+  invoke<AppSettings>('set_profile_dir', { path })

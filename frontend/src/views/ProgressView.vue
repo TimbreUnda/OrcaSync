@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { cancelSync, PROGRESS_EVENT, type ProgressEvent } from '../ipc'
 import AppShell from '../components/AppShell.vue'
 import AppSidebar from '../components/AppSidebar.vue'
 
@@ -12,44 +14,111 @@ const direction = computed<'upload' | 'download'>(() =>
 )
 const verb = computed(() => (direction.value === 'upload' ? 'Uploading' : 'Downloading'))
 
-const total = 142
 const done = ref(0)
-const progress = computed(() => Math.round((done.value / total) * 100))
+const total = ref(0)
+const currentFile = ref('')
+const failed = ref<string | null>(null)
+const progress = computed(() =>
+  total.value === 0 ? 0 : Math.round((done.value / total.value) * 100),
+)
 
+type StepKey = 'auth' | 'snap' | 'pack' | 'xfer' | 'verify'
 interface Step {
-  key: string
+  key: StepKey
   label: string
   state: 'done' | 'current' | 'pending'
 }
 const steps = ref<Step[]>([
-  { key: 'auth', label: 'Authenticated with GitHub', state: 'done' },
-  { key: 'snap', label: direction.value === 'upload' ? 'Snapshot of remote saved' : 'Snapshot of local saved', state: 'done' },
-  { key: 'pack', label: direction.value === 'upload' ? 'Packed local files' : 'Fetched remote files', state: 'done' },
-  { key: 'xfer', label: direction.value === 'upload' ? 'Uploading to remote…' : 'Writing to local folder…', state: 'current' },
+  { key: 'auth', label: 'Authenticate', state: 'current' },
+  {
+    key: 'snap',
+    label: direction.value === 'upload' ? 'Snapshot of remote' : 'Snapshot of local',
+    state: 'pending',
+  },
+  {
+    key: 'pack',
+    label: direction.value === 'upload' ? 'Pack local files' : 'Fetch remote files',
+    state: 'pending',
+  },
+  {
+    key: 'xfer',
+    label: direction.value === 'upload' ? 'Upload to remote' : 'Write to local folder',
+    state: 'pending',
+  },
   { key: 'verify', label: 'Verify and finalize', state: 'pending' },
 ])
 
-let timer: ReturnType<typeof setInterval> | null = null
+function advanceTo(key: StepKey) {
+  const order: StepKey[] = ['auth', 'snap', 'pack', 'xfer', 'verify']
+  const target = order.indexOf(key)
+  for (const s of steps.value) {
+    const i = order.indexOf(s.key)
+    s.state = i < target ? 'done' : i === target ? 'current' : 'pending'
+  }
+}
 
-onMounted(() => {
-  timer = setInterval(() => {
-    if (done.value < total) {
-      done.value = Math.min(total, done.value + Math.ceil(total / 25))
-    }
-    if (done.value >= total) {
-      const xfer = steps.value.find((s) => s.key === 'xfer')!
-      const verify = steps.value.find((s) => s.key === 'verify')!
-      xfer.state = 'done'
-      xfer.label = direction.value === 'upload' ? 'Uploaded to remote' : 'Wrote to local folder'
-      verify.state = 'done'
-      if (timer) clearInterval(timer)
-      setTimeout(() => router.push('/sync'), 800)
-    }
-  }, 250)
+function markAllDone() {
+  for (const s of steps.value) s.state = 'done'
+}
+
+let unlisten: UnlistenFn | null = null
+let redirectTimer: ReturnType<typeof setTimeout> | null = null
+
+onMounted(async () => {
+  try {
+    unlisten = await listen<ProgressEvent>(PROGRESS_EVENT, (e) => {
+      const p = e.payload
+      switch (p.step) {
+        case 'auth':
+          advanceTo('auth')
+          break
+        case 'snapshot':
+          advanceTo('snap')
+          break
+        case 'pack':
+          advanceTo('pack')
+          total.value = p.total
+          break
+        case 'transfer':
+          advanceTo('xfer')
+          done.value = p.done
+          total.value = p.total
+          currentFile.value = p.file
+          break
+        case 'verify':
+          advanceTo('verify')
+          break
+        case 'done':
+          markAllDone()
+          if (total.value === 0) total.value = done.value
+          if (done.value === 0 && total.value > 0) done.value = total.value
+          if (!redirectTimer) {
+            redirectTimer = setTimeout(() => router.push('/sync'), 800)
+          }
+          break
+        case 'failed':
+          failed.value = p.message
+          break
+      }
+    })
+  } catch {
+    /* not in tauri */
+  }
 })
+
 onUnmounted(() => {
-  if (timer) clearInterval(timer)
+  if (unlisten) unlisten()
+  if (redirectTimer) clearTimeout(redirectTimer)
 })
+
+async function onCancel() {
+  try {
+    await cancelSync()
+  } catch {
+    /* ignore */
+  }
+  router.push('/sync')
+}
 
 const dashOffset = computed(() => {
   const c = 226
@@ -65,10 +134,8 @@ const dashOffset = computed(() => {
 
     <div class="os-toolbar">
       <div class="os-toolbar-title">{{ verb }}…</div>
-      <span class="os-toolbar-sub">·</span>
-      <span class="os-toolbar-sub">orcaslicer-cfg</span>
       <div style="flex: 1" />
-      <button class="os-btn" type="button" @click="router.push('/sync')">Cancel</button>
+      <button class="os-btn" type="button" @click="onCancel">Cancel</button>
     </div>
 
     <div class="os-content centered">
@@ -97,14 +164,21 @@ const dashOffset = computed(() => {
       </div>
 
       <div style="text-align: center">
-        <div class="os-h1" style="margin-bottom: 4px">{{ verb }} {{ done }} of {{ total }} files</div>
-        <div class="os-muted" style="font-size: 12.5px">{{ Math.max(0, Math.round(((total - done) / total) * 20)) }} seconds remaining</div>
+        <div class="os-h1" style="margin-bottom: 4px">
+          <template v-if="failed">Sync failed</template>
+          <template v-else-if="total > 0">{{ verb }} {{ done }} of {{ total }} files</template>
+          <template v-else>{{ verb }}…</template>
+        </div>
+        <div v-if="failed" class="os-muted" style="font-size: 12.5px; max-width: 360px">{{ failed }}</div>
+        <div v-else class="os-muted" style="font-size: 12.5px">
+          {{ progress < 100 ? `${progress}% complete` : 'Finalizing…' }}
+        </div>
       </div>
 
       <div style="width: 100%; max-width: 360px">
         <div class="os-progress"><div class="os-progress-fill" :style="{ width: progress + '%' }" /></div>
         <div class="bar-row">
-          <span class="os-faint os-mono">filaments/polymide-pa6cf-0.6.json</span>
+          <span class="os-faint os-mono">{{ currentFile || '—' }}</span>
           <span class="os-mono">{{ progress }}%</span>
         </div>
       </div>

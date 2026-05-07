@@ -22,7 +22,7 @@ const progress = computed(() =>
   total.value === 0 ? 0 : Math.round((done.value / total.value) * 100),
 )
 
-type StepKey = 'auth' | 'snap' | 'pack' | 'xfer' | 'verify'
+type StepKey = 'auth' | 'pack' | 'xfer' | 'verify'
 interface Step {
   key: StepKey
   label: string
@@ -30,11 +30,6 @@ interface Step {
 }
 const steps = ref<Step[]>([
   { key: 'auth', label: 'Authenticate', state: 'current' },
-  {
-    key: 'snap',
-    label: direction.value === 'upload' ? 'Snapshot of remote' : 'Snapshot of local',
-    state: 'pending',
-  },
   {
     key: 'pack',
     label: direction.value === 'upload' ? 'Pack local files' : 'Fetch remote files',
@@ -49,7 +44,7 @@ const steps = ref<Step[]>([
 ])
 
 function advanceTo(key: StepKey) {
-  const order: StepKey[] = ['auth', 'snap', 'pack', 'xfer', 'verify']
+  const order: StepKey[] = ['auth', 'pack', 'xfer', 'verify']
   const target = order.indexOf(key)
   for (const s of steps.value) {
     const i = order.indexOf(s.key)
@@ -71,9 +66,6 @@ onMounted(async () => {
       switch (p.step) {
         case 'auth':
           advanceTo('auth')
-          break
-        case 'snapshot':
-          advanceTo('snap')
           break
         case 'pack':
           advanceTo('pack')

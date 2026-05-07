@@ -6,6 +6,8 @@ import {
   getSyncStatus,
   hostLabel,
   listHistory,
+  startDownload,
+  startUpload,
   type HistoryEvent,
   type ManifestEntry,
   type OnboardingDraft,
@@ -268,11 +270,28 @@ const reasonColor = computed(() => {
   return 'var(--accent)'
 })
 
+type ConfirmKind = 'upload' | 'download'
+const confirmKind = ref<ConfirmKind | null>(null)
+
 function onUpload() {
-  router.push('/upload')
+  confirmKind.value = 'upload'
 }
 function onDownload() {
-  router.push('/download')
+  confirmKind.value = 'download'
+}
+function closeConfirm() {
+  confirmKind.value = null
+}
+function runConfirm() {
+  const kind = confirmKind.value
+  if (!kind) return
+  confirmKind.value = null
+  router.push(`/sync/progress?dir=${kind}`)
+  if (kind === 'upload') void startUpload()
+  else void startDownload()
+}
+function openDiff(entry: ManifestEntry) {
+  router.push({ name: 'diff', params: { kind: entry.kind, id: entry.id } })
 }
 </script>
 
@@ -418,7 +437,7 @@ function onDownload() {
         </div>
       </div>
 
-      <div class="os-card pending-card">
+      <div v-if="!isFirst" class="os-card pending-card">
         <div class="pending-head">
           <span class="os-h2">Pending local changes</span>
           <span class="os-faint pending-count">
@@ -429,10 +448,12 @@ function onDownload() {
           No differences between local profiles and the remote backup.
         </div>
         <div v-else class="os-list">
-          <div
+          <button
             v-for="c in pendingChanges"
             :key="`${c.kind}/${c.entry.kind}/${c.entry.id}`"
-            class="os-list-row"
+            class="os-list-row hover pending-row"
+            type="button"
+            @click="openDiff(c.entry)"
           >
             <span class="os-badge" :class="`os-badge-${c.kind}`">{{ changeBadgeLabel(c.kind) }}</span>
             <div style="flex: 1; min-width: 0">
@@ -443,7 +464,8 @@ function onDownload() {
                 <span class="os-mono pending-hash">{{ c.entry.content_hash.slice(0, 8) }}</span>
               </div>
             </div>
-          </div>
+            <span class="pending-chevron os-faint" aria-hidden="true">›</span>
+          </button>
         </div>
       </div>
 
@@ -451,6 +473,55 @@ function onDownload() {
         <span class="os-faint">Auto-check every 30 min</span>
       </div>
     </div>
+
+      <div v-if="confirmKind" class="modal-backdrop" @click.self="closeConfirm">
+        <div class="modal os-card" role="dialog" aria-modal="true">
+          <div class="modal-head">
+            <span
+              class="modal-icon"
+              :class="confirmKind === 'upload' ? 'modal-icon-upload' : 'modal-icon-download'"
+            >
+              <svg v-if="confirmKind === 'upload'" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 14V5M4 9l4-4 4 4M2 2h12" />
+              </svg>
+              <svg v-else width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 2v9M4 7l4 4 4-4M2 14h12" />
+              </svg>
+            </span>
+            <div>
+              <div class="os-h2">
+                {{ confirmKind === 'upload' ? 'Upload to remote?' : 'Download from remote?' }}
+              </div>
+              <div class="os-faint modal-sub">
+                {{
+                  confirmKind === 'upload'
+                    ? `Replace ${repoLabel} with this device's profiles.`
+                    : `Replace this device's profiles with ${repoLabel}.`
+                }}
+              </div>
+            </div>
+          </div>
+          <div class="modal-body os-faint">
+            <span style="color: var(--warn); display: inline-flex; vertical-align: middle; margin-right: 6px">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 1.5l7 12.5H1z" />
+                <path d="M8 6.5v3.5M8 12.2v.1" />
+              </svg>
+            </span>
+            {{
+              confirmKind === 'upload'
+                ? 'Anything on the remote that differs will be overwritten.'
+                : 'Local changes that aren’t on the remote will be lost.'
+            }}
+          </div>
+          <div class="modal-actions">
+            <button class="os-btn" type="button" @click="closeConfirm">Cancel</button>
+            <button class="os-btn os-btn-primary" type="button" @click="runConfirm">
+              {{ confirmKind === 'upload' ? 'Upload & overwrite' : 'Download & overwrite' }}
+            </button>
+          </div>
+        </div>
+      </div>
   </AppShell>
 </template>
 
@@ -700,6 +771,80 @@ function onDownload() {
 }
 .pending-hash {
   font-size: 10.5px;
+}
+.pending-row {
+  width: 100%;
+  border: none;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.pending-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.pending-chevron {
+  font-size: 18px;
+  line-height: 1;
+  padding: 0 4px;
+}
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: color-mix(in oklch, #000 35%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+.modal {
+  width: min(380px, calc(100vw - 32px));
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.25);
+}
+.modal-head {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+.modal-icon {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.modal-icon-upload {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.modal-icon-download {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.modal-sub {
+  font-size: 12.5px;
+  margin-top: 2px;
+}
+.modal-body {
+  font-size: 12.5px;
+  line-height: 1.5;
+  background: var(--bg-sunk);
+  padding: 10px 12px;
+  border-radius: 8px;
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
 }
 .footer-meta {
   display: flex;

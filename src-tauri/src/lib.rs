@@ -34,6 +34,7 @@ pub fn run() {
             commands::github_fetch_user,
             commands::github_list_repos,
             commands::get_sync_status,
+            commands::get_profile_diff,
             commands::start_upload,
             commands::start_download,
             commands::cancel_sync,

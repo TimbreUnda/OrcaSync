@@ -152,7 +152,6 @@ export interface SyncStatus {
 
 export type ProgressEvent =
   | { step: 'auth' }
-  | { step: 'snapshot' }
   | { step: 'pack'; total: number }
   | { step: 'transfer'; done: number; total: number; file: string }
   | { step: 'verify' }
@@ -162,6 +161,16 @@ export type ProgressEvent =
 export const PROGRESS_EVENT = 'sync:progress'
 
 export const getSyncStatus = () => invoke<SyncStatus>('get_sync_status')
+
+export interface ProfileDiff {
+  kind: ProfileKind
+  id: string
+  local: unknown | null
+  remote: unknown | null
+}
+
+export const getProfileDiff = (kind: ProfileKind, id: string) =>
+  invoke<ProfileDiff>('get_profile_diff', { kind, id })
 export const startUpload = () => invoke<void>('start_upload')
 export const startDownload = () => invoke<void>('start_download')
 export const cancelSync = () => invoke<void>('cancel_sync')

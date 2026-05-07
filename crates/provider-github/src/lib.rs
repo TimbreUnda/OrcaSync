@@ -325,7 +325,6 @@ impl SyncProvider for GitHubProvider {
         if self.token.is_empty() {
             return Err(ProviderError::Auth("missing github token".into()));
         }
-        ctx.emit(ProgressEvent::Snapshot);
 
         let total = profiles.profiles.len() as u32;
         ctx.emit(ProgressEvent::Pack { total });
@@ -398,12 +397,25 @@ impl SyncProvider for GitHubProvider {
         .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?
     }
 
+    async fn read_remote_set(&self) -> Result<Option<ProfileSet>, ProviderError> {
+        let repo_dir = self.repo_dir.clone();
+        let remote_url = self.remote_url();
+        let branch = self.branch.clone();
+        let token = self.token.clone();
+        tokio::task::spawn_blocking(move || -> Result<Option<ProfileSet>, ProviderError> {
+            let repo = open_or_init(&repo_dir, &remote_url).map_err(map_git)?;
+            let _ = fetch_remote(&repo, &branch, &token).map_err(map_git)?;
+            Ok(read_remote_profiles(&repo, &branch)?.map(|(set, _)| set))
+        })
+        .await
+        .map_err(|e| ProviderError::Other(anyhow::anyhow!(e)))?
+    }
+
     async fn download(&self, ctx: &SyncCtx) -> Result<ProfileSet, ProviderError> {
         ctx.emit(ProgressEvent::Auth);
         if self.token.is_empty() {
             return Err(ProviderError::Auth("missing github token".into()));
         }
-        ctx.emit(ProgressEvent::Snapshot);
         ctx.emit(ProgressEvent::Pack { total: 0 });
 
         let repo_dir = self.repo_dir.clone();

@@ -170,9 +170,6 @@ pub struct SyncStatus {
 #[serde(tag = "step", rename_all = "kebab-case")]
 pub enum ProgressEvent {
     Auth,
-    /// Pre-transfer snapshot step. Emitted as a no-op for now so the UI's
-    /// step list doesn't need re-plumbing when real snapshots land.
-    Snapshot,
     Pack {
         total: u32,
     },
@@ -256,6 +253,14 @@ pub trait SyncProvider: Send + Sync {
     /// up yet (e.g. Google Drive stub).
     async fn read_history(&self) -> Result<Vec<HistoryEvent>, ProviderError> {
         Ok(Vec::new())
+    }
+
+    /// Snapshot of the remote profile set with full bodies. Used for
+    /// per-preset diff views. Returns `None` if the remote is empty / not
+    /// initialised. Default impl is `Ok(None)` for providers that haven't
+    /// been wired up yet.
+    async fn read_remote_set(&self) -> Result<Option<ProfileSet>, ProviderError> {
+        Ok(None)
     }
 }
 

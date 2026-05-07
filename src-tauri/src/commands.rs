@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use orcasync_core::{Manifest, ManifestDiff, ProfileSet};
+use orcasync_core::{Manifest, ManifestDiff, ProfileKind, ProfileSet};
 use orcasync_providers::{HistoryEvent, OnboardingDraft, ProviderConfig, ProviderKind, SyncStatus};
 use provider_localfs::LocalFsProvider;
 use serde::{Deserialize, Serialize};
@@ -297,6 +297,25 @@ fn map_err<E: std::fmt::Display>(e: E) -> AppError {
 #[tauri::command]
 pub async fn get_sync_status<R: Runtime>(app: AppHandle<R>) -> Result<SyncStatus, AppError> {
     crate::sync::get_status(&app).await
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProfileDiff {
+    pub kind: ProfileKind,
+    pub id: String,
+    pub local: Option<serde_json::Value>,
+    pub remote: Option<serde_json::Value>,
+}
+
+/// Fetch local + remote bodies for a single preset so the UI can render a
+/// per-key diff. Returns `None` on either side when that side is missing.
+#[tauri::command]
+pub async fn get_profile_diff<R: Runtime>(
+    app: AppHandle<R>,
+    kind: ProfileKind,
+    id: String,
+) -> Result<ProfileDiff, AppError> {
+    crate::sync::get_profile_diff(&app, kind, id).await
 }
 
 #[tauri::command]

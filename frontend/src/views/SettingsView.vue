@@ -55,7 +55,6 @@ const storageSub = computed(() => {
 
 const checkInterval = ref<'0' | '5' | '30' | '60' | 'launch'>('30')
 const notifyOnRemote = ref(true)
-const snapshotBefore = ref(true)
 const encrypt = computed(() => draft.value?.encrypt ?? false)
 
 async function refresh() {
@@ -177,24 +176,6 @@ async function disconnect() {
       <div class="os-card section-card">
         <div class="section-head"><div class="os-h3">Safety</div></div>
         <div class="section-body">
-          <div class="row">
-            <div class="row-text">
-              <div class="row-title">Snapshot before overwriting</div>
-              <div class="os-faint row-sub">
-                Always save a local copy before uploading or downloading. You can roll back from
-                History.
-              </div>
-            </div>
-            <button
-              type="button"
-              class="toggle"
-              :class="{ on: snapshotBefore }"
-              :aria-pressed="snapshotBefore"
-              @click="snapshotBefore = !snapshotBefore"
-            >
-              <span class="knob" />
-            </button>
-          </div>
           <div class="row">
             <div class="row-text">
               <div class="row-title">Encrypt files in transit and at rest</div>

@@ -106,6 +106,42 @@ pub async fn get_status<R: Runtime>(app: &AppHandle<R>) -> Result<SyncStatus, Ap
     Ok(provider.status().await.map_err(AppError::from)?)
 }
 
+pub async fn get_profile_diff<R: Runtime>(
+    app: &AppHandle<R>,
+    kind: ProfileKind,
+    id: String,
+) -> Result<crate::commands::ProfileDiff, AppError> {
+    let provider = build_provider(app)?;
+
+    let local_root = settings::effective_profile_dir(app)?;
+    let local_id = id.clone();
+    let local_kind = kind;
+    let local_set = tokio::task::spawn_blocking(move || orcasync_fs::scan_profiles(&local_root))
+        .await
+        .map_err(|e| AppError::Message(e.to_string()))?
+        .map_err(|e| AppError::Message(e.to_string()))?;
+    let local = local_set
+        .profiles
+        .into_iter()
+        .find(|p| p.kind == local_kind && p.id == local_id)
+        .map(|p| p.body);
+
+    let remote_set = provider.read_remote_set().await.map_err(AppError::from)?;
+    let remote = remote_set.and_then(|set| {
+        set.profiles
+            .into_iter()
+            .find(|p| p.kind == kind && p.id == id)
+            .map(|p| p.body)
+    });
+
+    Ok(crate::commands::ProfileDiff {
+        kind,
+        id,
+        local,
+        remote,
+    })
+}
+
 fn provider_kind<R: Runtime>(app: &AppHandle<R>) -> Result<ProviderKind, AppError> {
     let draft = onboarding::load(app)?;
     draft

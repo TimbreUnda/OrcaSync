@@ -52,6 +52,12 @@ const router = createRouter({
       component: () => import('../views/ProgressView.vue'),
     },
     {
+      path: '/diff/:kind/:id',
+      name: 'diff',
+      component: () => import('../views/DiffView.vue'),
+      props: true,
+    },
+    {
       path: '/history',
       name: 'history',
       component: () => import('../views/HistoryView.vue'),

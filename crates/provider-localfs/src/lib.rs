@@ -243,7 +243,6 @@ impl SyncProvider for LocalFsProvider {
         ctx: &SyncCtx,
     ) -> Result<SyncReport, ProviderError> {
         ctx.emit(ProgressEvent::Auth);
-        ctx.emit(ProgressEvent::Snapshot);
         let total = profiles.profiles.len() as u32;
         ctx.emit(ProgressEvent::Pack { total });
 
@@ -280,9 +279,13 @@ impl SyncProvider for LocalFsProvider {
         self.read_history_file().await
     }
 
+    async fn read_remote_set(&self) -> Result<Option<ProfileSet>, ProviderError> {
+        let set = self.read_all().await?;
+        Ok((!set.profiles.is_empty()).then_some(set))
+    }
+
     async fn download(&self, ctx: &SyncCtx) -> Result<ProfileSet, ProviderError> {
         ctx.emit(ProgressEvent::Auth);
-        ctx.emit(ProgressEvent::Snapshot);
         let set = self.read_all().await?;
         let total = set.profiles.len() as u32;
         ctx.emit(ProgressEvent::Pack { total });

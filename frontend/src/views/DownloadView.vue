@@ -17,7 +17,6 @@ const router = useRouter()
 const draft = ref<OnboardingDraft | null>(null)
 const profileDir = ref<string>('—')
 const host = ref<string>('this device')
-const saveSnapshot = ref(true)
 const status = ref<SyncStatus | null>(null)
 
 onMounted(async () => {
@@ -139,13 +138,6 @@ function onConfirm() {
         </div>
       </div>
 
-      <label class="snapshot-row">
-        <input v-model="saveSnapshot" type="checkbox" style="margin-top: 2px" />
-        <div>
-          Save a snapshot of current local profiles first
-          <span class="os-faint" style="font-size: 11.5px">· you can roll back from History</span>
-        </div>
-      </label>
     </div>
 
     <div class="os-footer">
@@ -222,12 +214,5 @@ function onConfirm() {
 }
 .stat-l {
   font-size: 11px;
-}
-.snapshot-row {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  font-size: 12.5px;
-  cursor: default;
 }
 </style>

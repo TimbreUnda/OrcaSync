@@ -6,6 +6,7 @@ import {
   getOnboardingDraft,
   getSyncStatus,
   hostLabel,
+  isOrcaRunning,
   startDownload,
   type OnboardingDraft,
   type SyncStatus,
@@ -18,6 +19,21 @@ const draft = ref<OnboardingDraft | null>(null)
 const profileDir = ref<string>('—')
 const host = ref<string>('this device')
 const status = ref<SyncStatus | null>(null)
+const orcaRunning = ref(false)
+const checkingOrca = ref(false)
+const startError = ref<string | null>(null)
+const starting = ref(false)
+
+async function refreshOrcaState() {
+  checkingOrca.value = true
+  try {
+    orcaRunning.value = await isOrcaRunning()
+  } catch {
+    orcaRunning.value = false
+  } finally {
+    checkingOrca.value = false
+  }
+}
 
 onMounted(async () => {
   try {
@@ -31,6 +47,7 @@ onMounted(async () => {
     profileDir.value = p
     status.value = s
     host.value = h
+    void refreshOrcaState()
   } catch {
     /* not in tauri */
   }
@@ -50,9 +67,19 @@ const remoteCounts = computed(() => {
 })
 const remoteTotal = computed(() => status.value?.remote.manifest?.entries.length ?? 0)
 
-function onConfirm() {
-  router.push('/sync/progress?dir=download')
-  void startDownload()
+async function onConfirm() {
+  if (starting.value) return
+  startError.value = null
+  starting.value = true
+  try {
+    await startDownload()
+    router.push('/sync/progress?dir=download')
+  } catch (e) {
+    startError.value = e instanceof Error ? e.message : String(e)
+    void refreshOrcaState()
+  } finally {
+    starting.value = false
+  }
 }
 </script>
 
@@ -102,6 +129,30 @@ function onConfirm() {
         </div>
       </div>
 
+      <div v-if="orcaRunning || startError" class="os-card os-card-tight warn-card block-card">
+        <span style="color: var(--warn); margin-top: 1px">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 1.5l7 12.5H1z" />
+            <path d="M8 6.5v3.5M8 12.2v.1" />
+          </svg>
+        </span>
+        <div style="font-size: 12.5px; line-height: 1.5; flex: 1">
+          <strong style="font-weight: 600">
+            {{ orcaRunning ? 'Close OrcaSlicer first.' : 'Couldn\'t start the download.' }}
+          </strong>
+          <div class="os-muted" style="margin-top: 4px">
+            {{
+              orcaRunning
+                ? 'It\'s running right now and caches profiles in memory — downloading while it\'s open risks file conflicts on Windows, and Orca won\'t see the new profiles until you restart it.'
+                : startError
+            }}
+          </div>
+        </div>
+        <button class="os-btn os-btn-ghost" type="button" :disabled="checkingOrca" @click="refreshOrcaState">
+          {{ checkingOrca ? 'Checking…' : 'Re-check' }}
+        </button>
+      </div>
+
       <div class="os-card os-card-tight warn-card">
         <span style="color: var(--warn); margin-top: 1px">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -145,7 +196,12 @@ function onConfirm() {
         Replacing <span class="os-mono" style="color: var(--text)">{{ profileDir }}</span>
       </span>
       <button class="os-btn os-btn-ghost" type="button" @click="router.back()">Cancel</button>
-      <button class="os-btn os-btn-primary" type="button" @click="onConfirm">
+      <button
+        class="os-btn os-btn-primary"
+        type="button"
+        :disabled="orcaRunning || checkingOrca || starting"
+        @click="onConfirm"
+      >
         <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <path d="M8 2v9M4 7l4 4 4-4M2 14h12" />
         </svg>
@@ -191,6 +247,9 @@ function onConfirm() {
   gap: 10px;
   background: var(--warn-soft);
   border: 1px solid color-mix(in oklch, var(--warn) 30%, transparent);
+}
+.block-card {
+  align-items: center;
 }
 .will-head {
   padding: 10px 14px;

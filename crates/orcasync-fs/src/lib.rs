@@ -2,9 +2,12 @@
 //! directory, scan profiles into a [`ProfileSet`], and (later) watch for
 //! changes.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use orcasync_core::{Profile, ProfileKind, ProfileSet};
+
+pub mod process;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
@@ -24,6 +27,11 @@ pub enum FsError {
     },
     #[error(transparent)]
     Core(#[from] orcasync_core::CoreError),
+    #[error(
+        "OrcaSlicer is running. Close it before continuing — it caches profiles in memory and \
+         may hold files open on Windows, so changes won't be applied cleanly until you restart it."
+    )]
+    OrcaRunning,
 }
 
 /// Active OrcaSlicer profile directory for the current OS.
@@ -130,6 +138,125 @@ pub fn dir_last_modified(root: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
         }
     }
     latest.map(chrono::DateTime::<chrono::Utc>::from)
+}
+
+/// Replace the contents of an OrcaSlicer profile root with `set`, atomically
+/// per file: stage every incoming profile as `<id>.json.new`, rename into
+/// place once all stages succeed, then sweep `.json` files that aren't part
+/// of the new set. Refuses to run while OrcaSlicer is open — Orca caches
+/// profiles in memory and on Windows holds them open, so a write while it's
+/// running risks conflicts and won't be visible until restart.
+pub async fn write_profile_set(root: &Path, set: &ProfileSet) -> Result<(), FsError> {
+    if process::is_orca_running() {
+        return Err(FsError::OrcaRunning);
+    }
+
+    let mut wanted: HashMap<ProfileKind, HashSet<String>> = HashMap::new();
+    for p in &set.profiles {
+        wanted
+            .entry(p.kind)
+            .or_default()
+            .insert(format!("{}.json", p.id));
+    }
+
+    for kind in ProfileKind::ALL {
+        let dir = root.join(kind.orca_dir());
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| FsError::Io {
+                path: dir,
+                source: e,
+            })?;
+    }
+
+    // Sweep stale `.new` files from a previous interrupted run before we
+    // start staging — otherwise we could rename someone else's leftover and
+    // corrupt unrelated profiles.
+    for kind in ProfileKind::ALL {
+        let dir = root.join(kind.orca_dir());
+        let mut rd = match tokio::fs::read_dir(&dir).await {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        while let Some(entry) = rd.next_entry().await.map_err(|e| FsError::Io {
+            path: dir.clone(),
+            source: e,
+        })? {
+            let name = entry.file_name();
+            if name.to_string_lossy().ends_with(".json.new") {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
+    }
+
+    // Phase 1: stage every incoming file as `<id>.json.new`.
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(set.profiles.len());
+    let mut stage_err: Option<FsError> = None;
+    for p in &set.profiles {
+        let dir = root.join(p.kind.orca_dir());
+        let final_path = dir.join(format!("{}.json", p.id));
+        let stage_path = dir.join(format!("{}.json.new", p.id));
+        let bytes = match serde_json::to_vec_pretty(&p.body) {
+            Ok(b) => b,
+            Err(e) => {
+                stage_err = Some(FsError::Parse {
+                    path: stage_path.clone(),
+                    source: e,
+                });
+                break;
+            }
+        };
+        if let Err(e) = tokio::fs::write(&stage_path, &bytes).await {
+            stage_err = Some(FsError::Io {
+                path: stage_path,
+                source: e,
+            });
+            break;
+        }
+        staged.push((stage_path, final_path));
+    }
+    if let Some(e) = stage_err {
+        for (stage_path, _) in &staged {
+            let _ = tokio::fs::remove_file(stage_path).await;
+        }
+        return Err(e);
+    }
+
+    // Phase 2: commit. Per-file rename is atomic on POSIX and on Windows.
+    for (stage_path, final_path) in &staged {
+        tokio::fs::rename(stage_path, final_path)
+            .await
+            .map_err(|e| FsError::Io {
+                path: final_path.clone(),
+                source: e,
+            })?;
+    }
+
+    // Phase 3: prune files that aren't in the new set.
+    for kind in ProfileKind::ALL {
+        let dir = root.join(kind.orca_dir());
+        let empty = HashSet::new();
+        let want = wanted.get(&kind).unwrap_or(&empty);
+        let mut rd = tokio::fs::read_dir(&dir).await.map_err(|e| FsError::Io {
+            path: dir.clone(),
+            source: e,
+        })?;
+        while let Some(entry) = rd.next_entry().await.map_err(|e| FsError::Io {
+            path: dir.clone(),
+            source: e,
+        })? {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !name_str.ends_with(".json") || name_str.ends_with(".json.new") {
+                continue;
+            }
+            if !want.contains(name_str.as_ref()) {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

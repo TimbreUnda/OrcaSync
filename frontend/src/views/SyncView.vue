@@ -272,23 +272,37 @@ const reasonColor = computed(() => {
 
 type ConfirmKind = 'upload' | 'download'
 const confirmKind = ref<ConfirmKind | null>(null)
+const confirmError = ref<string | null>(null)
+const confirmRunning = ref(false)
 
 function onUpload() {
+  confirmError.value = null
   confirmKind.value = 'upload'
 }
 function onDownload() {
+  confirmError.value = null
   confirmKind.value = 'download'
 }
 function closeConfirm() {
+  if (confirmRunning.value) return
   confirmKind.value = null
+  confirmError.value = null
 }
-function runConfirm() {
+async function runConfirm() {
   const kind = confirmKind.value
-  if (!kind) return
-  confirmKind.value = null
-  router.push(`/sync/progress?dir=${kind}`)
-  if (kind === 'upload') void startUpload()
-  else void startDownload()
+  if (!kind || confirmRunning.value) return
+  confirmError.value = null
+  confirmRunning.value = true
+  try {
+    if (kind === 'upload') await startUpload()
+    else await startDownload()
+    confirmKind.value = null
+    router.push(`/sync/progress?dir=${kind}`)
+  } catch (e) {
+    confirmError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    confirmRunning.value = false
+  }
 }
 function openDiff(entry: ManifestEntry) {
   router.push({ name: 'diff', params: { kind: entry.kind, id: entry.id } })
@@ -514,10 +528,19 @@ function openDiff(entry: ManifestEntry) {
                 : 'Local changes that aren’t on the remote will be lost.'
             }}
           </div>
+          <div v-if="confirmError" class="modal-error">
+            {{ confirmError }}
+          </div>
           <div class="modal-actions">
-            <button class="os-btn" type="button" @click="closeConfirm">Cancel</button>
-            <button class="os-btn os-btn-primary" type="button" @click="runConfirm">
-              {{ confirmKind === 'upload' ? 'Upload & overwrite' : 'Download & overwrite' }}
+            <button class="os-btn" type="button" :disabled="confirmRunning" @click="closeConfirm">Cancel</button>
+            <button class="os-btn os-btn-primary" type="button" :disabled="confirmRunning" @click="runConfirm">
+              {{
+                confirmRunning
+                  ? 'Starting…'
+                  : confirmKind === 'upload'
+                    ? 'Upload & overwrite'
+                    : 'Download & overwrite'
+              }}
             </button>
           </div>
         </div>
@@ -839,6 +862,15 @@ function openDiff(entry: ManifestEntry) {
   background: var(--bg-sunk);
   padding: 10px 12px;
   border-radius: 8px;
+}
+.modal-error {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--err);
+  background: color-mix(in oklch, var(--err) 10%, transparent);
+  border: 1px solid color-mix(in oklch, var(--err) 30%, transparent);
+  border-radius: 8px;
+  padding: 8px 10px;
 }
 .modal-actions {
   display: flex;

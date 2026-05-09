@@ -17,3 +17,5 @@ directories.workspace = true
 notify.workspace = true
 walkdir.workspace = true
 chrono.workspace = true
+tokio.workspace = true
+sysinfo = { version = "0.32", default-features = false, features = ["system"] }

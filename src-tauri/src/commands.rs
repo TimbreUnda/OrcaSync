@@ -329,11 +329,16 @@ pub async fn start_upload<R: Runtime>(
 }
 
 #[tauri::command]
-pub async fn start_download<R: Runtime>(
+pub async fn start_download<R: Runtime + 'static>(
     app: AppHandle<R>,
     sync: State<'_, Sync>,
 ) -> Result<(), AppError> {
     crate::sync::run_download(app, sync.inner()).await
+}
+
+#[tauri::command]
+pub fn is_orca_running() -> bool {
+    orcasync_fs::process::is_orca_running()
 }
 
 #[tauri::command]
@@ -343,7 +348,7 @@ pub async fn cancel_sync(sync: State<'_, Sync>) -> Result<(), AppError> {
 }
 
 #[tauri::command]
-pub async fn rollback_to_history<R: Runtime>(
+pub async fn rollback_to_history<R: Runtime + 'static>(
     app: AppHandle<R>,
     sync: State<'_, Sync>,
     anchor: HistoryAnchor,

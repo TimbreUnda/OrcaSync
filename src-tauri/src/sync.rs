@@ -2,7 +2,6 @@
 //! onboarding draft, runs upload/download tasks one at a time, and streams
 //! progress events to the frontend.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -14,7 +13,7 @@ use orcasync_providers::{
 };
 use provider_github::GitHubProvider;
 use provider_localfs::LocalFsProvider;
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::Mutex;
 
 use crate::error::AppError;
@@ -215,22 +214,31 @@ async fn run_upload_inner<R: Runtime>(
     Ok(())
 }
 
-pub async fn run_download<R: Runtime>(
+/// Validate the request synchronously (Orca-not-running, slot free, provider
+/// configured), then spawn the long-running sync as a background task that
+/// emits progress events. Returns `Ok` once validation passes — the frontend
+/// can then navigate to the progress view; failures during the background
+/// task arrive as `ProgressEvent::Failed`.
+pub async fn run_download<R: Runtime + 'static>(
     app: AppHandle<R>,
     sync: &Sync,
 ) -> Result<(), AppError> {
+    ensure_orca_closed()?;
     let cancel = sync.begin().await?;
-    let result = run_download_inner(app.clone(), cancel.clone()).await;
-    sync.end().await;
-    if let Err(e) = &result {
-        let _ = app.emit(
-            PROGRESS_EVENT,
-            ProgressEvent::Failed {
-                message: e.to_string(),
-            },
-        );
-    }
-    result
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = run_download_inner(app2.clone(), cancel).await;
+        app2.state::<Sync>().end().await;
+        if let Err(e) = &result {
+            let _ = app2.emit(
+                PROGRESS_EVENT,
+                ProgressEvent::Failed {
+                    message: e.to_string(),
+                },
+            );
+        }
+    });
+    Ok(())
 }
 
 async fn run_download_inner<R: Runtime>(
@@ -244,23 +252,34 @@ async fn run_download_inner<R: Runtime>(
     Ok(())
 }
 
-pub async fn run_rollback<R: Runtime>(
+pub async fn run_rollback<R: Runtime + 'static>(
     app: AppHandle<R>,
     sync: &Sync,
     anchor: HistoryAnchor,
 ) -> Result<(), AppError> {
+    ensure_orca_closed()?;
     let cancel = sync.begin().await?;
-    let result = run_rollback_inner(app.clone(), cancel.clone(), anchor).await;
-    sync.end().await;
-    if let Err(e) = &result {
-        let _ = app.emit(
-            PROGRESS_EVENT,
-            ProgressEvent::Failed {
-                message: e.to_string(),
-            },
-        );
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = run_rollback_inner(app2.clone(), cancel, anchor).await;
+        app2.state::<Sync>().end().await;
+        if let Err(e) = &result {
+            let _ = app2.emit(
+                PROGRESS_EVENT,
+                ProgressEvent::Failed {
+                    message: e.to_string(),
+                },
+            );
+        }
+    });
+    Ok(())
+}
+
+fn ensure_orca_closed() -> Result<(), AppError> {
+    if orcasync_fs::process::is_orca_running() {
+        return Err(AppError::from(orcasync_fs::FsError::OrcaRunning));
     }
-    result
+    Ok(())
 }
 
 async fn run_rollback_inner<R: Runtime>(
@@ -329,112 +348,7 @@ async fn write_local_profile_set<R: Runtime>(
     set: &ProfileSet,
 ) -> Result<(), AppError> {
     let root = settings::effective_profile_dir(app)?;
-
-    let mut wanted: std::collections::HashMap<ProfileKind, HashSet<String>> =
-        std::collections::HashMap::new();
-    for p in &set.profiles {
-        wanted
-            .entry(p.kind)
-            .or_default()
-            .insert(format!("{}.json", p.id));
-    }
-
-    // Ensure kind dirs exist.
-    for kind in ProfileKind::ALL {
-        let dir = root.join(kind.orca_dir());
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| AppError::Message(format!("create_dir_all {}: {e}", dir.display())))?;
-    }
-
-    // Sweep stale `.new` files from a previous interrupted run before we
-    // start staging — otherwise we could rename someone else's leftover
-    // and corrupt unrelated profiles.
-    for kind in ProfileKind::ALL {
-        let dir = root.join(kind.orca_dir());
-        let mut rd = match tokio::fs::read_dir(&dir).await {
-            Ok(rd) => rd,
-            Err(_) => continue,
-        };
-        while let Some(entry) = rd
-            .next_entry()
-            .await
-            .map_err(|e| AppError::Message(e.to_string()))?
-        {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.ends_with(".json.new") {
-                let _ = tokio::fs::remove_file(entry.path()).await;
-            }
-        }
-    }
-
-    // Phase 1: write every incoming file as `<id>.json.new`. If any fails,
-    // bail before touching the live files.
-    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(set.profiles.len());
-    let mut stage_err: Option<AppError> = None;
-    for p in &set.profiles {
-        let dir = root.join(p.kind.orca_dir());
-        let final_path = dir.join(format!("{}.json", p.id));
-        let stage_path = dir.join(format!("{}.json.new", p.id));
-        let bytes = match serde_json::to_vec_pretty(&p.body) {
-            Ok(b) => b,
-            Err(e) => {
-                stage_err = Some(AppError::Message(e.to_string()));
-                break;
-            }
-        };
-        if let Err(e) = tokio::fs::write(&stage_path, &bytes).await {
-            stage_err = Some(AppError::Message(format!(
-                "write {}: {e}",
-                stage_path.display()
-            )));
-            break;
-        }
-        staged.push((stage_path, final_path));
-    }
-    if let Some(e) = stage_err {
-        // Roll back staged files; live tree still intact.
-        for (stage_path, _) in &staged {
-            let _ = tokio::fs::remove_file(stage_path).await;
-        }
-        return Err(e);
-    }
-
-    // Phase 2: commit. Per-file rename is atomic on POSIX and on Windows
-    // (NTFS replaces atomically when target exists, since Rust 1.4 uses
-    // ReplaceFile/SetFileInformationByHandle under the hood).
-    for (stage_path, final_path) in &staged {
-        tokio::fs::rename(stage_path, final_path)
-            .await
-            .map_err(|e| AppError::Message(format!("rename {}: {e}", final_path.display())))?;
-    }
-
-    // Phase 3: only after every commit succeeded, delete files that aren't
-    // in the new set.
-    for kind in ProfileKind::ALL {
-        let dir = root.join(kind.orca_dir());
-        let empty = HashSet::new();
-        let want = wanted.get(&kind).unwrap_or(&empty);
-        let mut rd = tokio::fs::read_dir(&dir)
-            .await
-            .map_err(|e| AppError::Message(format!("read_dir {}: {e}", dir.display())))?;
-        while let Some(entry) = rd
-            .next_entry()
-            .await
-            .map_err(|e| AppError::Message(e.to_string()))?
-        {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if !name_str.ends_with(".json") || name_str.ends_with(".json.new") {
-                continue;
-            }
-            if !want.contains(name_str.as_ref()) {
-                let _ = tokio::fs::remove_file(entry.path()).await;
-            }
-        }
-    }
-
+    orcasync_fs::write_profile_set(&root, set).await?;
     Ok(())
 }
 

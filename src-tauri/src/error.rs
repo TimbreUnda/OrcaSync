@@ -18,3 +18,9 @@ impl From<ProviderError> for AppError {
         AppError::Message(e.to_string())
     }
 }
+
+impl From<orcasync_fs::FsError> for AppError {
+    fn from(e: orcasync_fs::FsError) -> Self {
+        AppError::Message(e.to_string())
+    }
+}

@@ -173,6 +173,7 @@ export const getProfileDiff = (kind: ProfileKind, id: string) =>
   invoke<ProfileDiff>('get_profile_diff', { kind, id })
 export const startUpload = () => invoke<void>('start_upload')
 export const startDownload = () => invoke<void>('start_download')
+export const isOrcaRunning = () => invoke<boolean>('is_orca_running')
 export const cancelSync = () => invoke<void>('cancel_sync')
 
 export type HistoryAnchor =

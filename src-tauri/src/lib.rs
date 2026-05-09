@@ -37,6 +37,7 @@ pub fn run() {
             commands::get_profile_diff,
             commands::start_upload,
             commands::start_download,
+            commands::is_orca_running,
             commands::cancel_sync,
             commands::rollback_to_history,
             commands::host_label,

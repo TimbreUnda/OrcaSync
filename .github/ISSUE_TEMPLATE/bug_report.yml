@@ -1,0 +1,42 @@
+name: Bug report
+description: Something is broken or behaves unexpectedly.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what did you get instead?
+    validations:
+      required: true
+  - type: input
+    id: orcasync-version
+    attributes:
+      label: OrcaSync version
+      description: From the Settings screen, or the release tag you installed.
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [Windows, macOS, Linux]
+    validations:
+      required: true
+  - type: input
+    id: orca-version
+    attributes:
+      label: OrcaSlicer version
+      placeholder: "2.x.x"
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Sync backend
+      options: [GitHub, Google Drive, Local / SMB, Other]
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / console output
+      description: Anything from `View → Toggle DevTools → Console`, or terminal output if running from source.
+      render: shell

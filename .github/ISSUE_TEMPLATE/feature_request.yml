@@ -1,0 +1,20 @@
+name: Feature request
+description: Suggest an idea, a new sync backend, or a UX improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What's the problem?
+      description: What are you trying to do that OrcaSync doesn't let you do well today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should it look like? Sketches, mockups, and rough API ideas welcome.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

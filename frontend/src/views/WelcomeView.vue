@@ -27,7 +27,7 @@ const features = [
 </script>
 
 <template>
-  <AppShell subtitle="Setup">
+  <AppShell>
     <div class="welcome-content">
       <div class="hero-icon">
         <svg width="36" height="36" viewBox="0 0 24 24" fill="none">

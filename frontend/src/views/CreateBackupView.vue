@@ -68,7 +68,7 @@ async function onCreate() {
 </script>
 
 <template>
-  <AppShell subtitle="Setup">
+  <AppShell>
     <div class="os-steps">
       <div
         v-for="s in steps"

@@ -19,7 +19,7 @@ reqwest.workspace = true
 chrono.workspace = true
 orcasync-fs.workspace = true
 tokio = { workspace = true, features = ["fs", "rt-multi-thread"] }
-git2 = { version = "0.19", default-features = false, features = [
+git2 = { version = "0.21", default-features = false, features = [
     "https",
     "vendored-libgit2",
     "vendored-openssl",
